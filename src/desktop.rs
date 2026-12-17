@@ -18,6 +18,10 @@ use windows::core::{HSTRING, PWSTR};
 
 const FAMILY: &str = "OpenAI.Codex_2p2nqsd0c76g0";
 
+pub fn app_id() -> HSTRING {
+    HSTRING::from(format!("{FAMILY}!App"))
+}
+
 pub fn launch(port: Option<u16>) -> Result<()> {
     let args = port.map_or_else(String::new, |p| {
         format!("--remote-debugging-address=127.0.0.1 --remote-debugging-port={p}")
@@ -26,7 +30,7 @@ pub fn launch(port: Option<u16>) -> Result<()> {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let manager: IApplicationActivationManager =
             CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)?;
-        manager.ActivateApplication(&HSTRING::from(format!("{FAMILY}!App")), &HSTRING::from(args), AO_NONE)?;
+        manager.ActivateApplication(&app_id(), &HSTRING::from(args), AO_NONE)?;
     }
     Ok(())
 }

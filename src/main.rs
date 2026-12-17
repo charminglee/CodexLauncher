@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use tungstenite::Message;
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows::core::w;
 
 mod desktop;
@@ -45,6 +46,7 @@ fn main() -> ExitCode {
 fn run() -> Result<()> {
     // 互斥体句柄由系统在进程结束时释放。
     unsafe {
+        SetCurrentProcessExplicitAppUserModelID(&desktop::app_id())?;
         let _mutex = CreateMutexW(None, false, w!("Local\\CodexLauncher.Resident"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return desktop::launch(None);
