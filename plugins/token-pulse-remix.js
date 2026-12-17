@@ -44,7 +44,7 @@ SOFTWARE.
   const codexPlusUsageStatusLineId = "codex-plus-throughput-statusline";
   const codexPlusUsagePopoverId = "codex-plus-throughput-popover";
   const codexPlusUsageStyleId = "codex-plus-throughput-statusline-style";
-  const codexPlusUsageVersion = 45;
+  const codexPlusUsageVersion = 47;
   const codexPlusUsageThemeKey = "tokenlens-theme";
   const codexPlusUsageGlobalApiKey = "__codexDailyTokenUsage";
   const codexPlusUsageDailyLedgerKey = "tokenlens-daily-usage";
@@ -130,9 +130,8 @@ SOFTWARE.
     magpieUsagePromise: null,
     magpieUsageError: "",
     appServicesPromise: null,
-    quota: [null, null],
     quotaRefreshAt: 0,
-    nativeLimits: null,
+    nativeLimits: [],
     logLimits: [],
     quotaAppServer: null,
     nativeMessageHandler: null,
@@ -156,6 +155,8 @@ SOFTWARE.
         speed: (value) => `${value} tok/s`,
         aria: "吞吐状态栏",
         quotaLabels: ["5h", "周"],
+        quotaMissing: "未提供",
+        quotaMissingTitle: (label) => `Codex 未提供 ${label} 额度数据`,
         quotaRemaining: (label, value) => `${label} 剩余 ${value}`,
         quotaReset: (time) => `${time} 重置`,
         labels: {
@@ -223,6 +224,8 @@ SOFTWARE.
       speed: (value) => `${value} tok/s`,
       aria: "Throughput status line",
       quotaLabels: ["5h", "Week"],
+      quotaMissing: "N/A",
+      quotaMissingTitle: (label) => `Codex did not report the ${label.toLowerCase()} limit`,
       quotaRemaining: (label, value) => `${label} remaining ${value}`,
       quotaReset: (time) => `Resets ${time}`,
       labels: {
@@ -2185,15 +2188,13 @@ SOFTWARE.
     const promise = Promise.resolve(bridge("/thread-usage-live", { session_id: id }))
       .then((result) => {
         if (codexPlusUsageState.disposed || result?.status !== "ok") return false;
-        if (id === codexPlusUsageState.threadId && Array.isArray(result.limits)) {
-          codexPlusUsageState.logLimits = result.limits;
-          if (!codexPlusUsageState.nativeLimits) codexPlusUsageApplyQuota(result.limits);
-        }
+        const hasLimits = id === codexPlusUsageState.threadId && Array.isArray(result.limits);
+        if (hasLimits) codexPlusUsageState.logLimits = result.limits;
         if (result.samples !== codexPlusUsageState.historySamples.length && id === codexPlusUsageState.threadId) {
           void codexPlusUsageLoadHistory(true);
         }
         const live = codexPlusUsageLatestLiveContext(result.events);
-        if (!live) return false;
+        if (!live) return hasLimits;
         const previous = codexPlusUsageState.liveContextByThread.get(id) || {};
         codexPlusUsageState.liveContextByThread.set(id, {
           contextTokens: live.contextTokens ?? previous.contextTokens,
@@ -3233,12 +3234,13 @@ SOFTWARE.
     if (Date.now() < state.quotaRefreshAt) return;
 
     state.quotaRefreshAt = Infinity;
-    let limits;
+    let limits = [];
     let refreshMs = 60_000;
     try {
       const result = await codexPlusUsageRequestDesktopQuota("account/rateLimits/read", { excludeResetCreditDetails: true });
-      limits = result?.rateLimitsByLimitId?.codex ?? result?.rateLimits;
-      if (limits?.limitId && limits.limitId !== "codex") limits = null;
+      limits = [result?.rateLimitsByLimitId?.codex, result?.rateLimits]
+        .filter((limit) => limit && (!limit.limitId || limit.limitId === "codex"))
+        .flatMap((limit) => [limit.primary, limit.secondary]);
     } catch {
       state.quotaAppServer = null;
       refreshMs = 15_000;
@@ -3247,20 +3249,29 @@ SOFTWARE.
     if (state.disposed) return;
     state.quotaRefreshAt = Date.now() + refreshMs;
     state.nativeLimits = limits;
-    codexPlusUsageApplyQuota(limits ? [limits.primary, limits.secondary] : state.logLimits);
+    codexPlusUsageRender(codexPlusUsageTurnSnapshot(state.turns.get(state.threadId), Date.now()));
   }
 
-  function codexPlusUsageApplyQuota(windows) {
-    const state = codexPlusUsageState;
-    state.quota = [300, 10_080].map((duration) => {
-      const window = windows.find((entry) => entry?.windowDurationMins === duration);
-      if (!Number.isFinite(window?.usedPercent) || (window.resetsAt && window.resetsAt * 1000 <= Date.now())) return null;
+  function codexPlusUsageQuotaSnapshot() {
+    const { nativeLimits, logLimits } = codexPlusUsageState;
+    const now = Date.now();
+    const valid = (entry) => Number.isFinite(entry?.usedPercent)
+      && (entry.resetsAt == null || entry.resetsAt * 1000 > now);
+    const native = nativeLimits.filter(valid);
+    const logged = logLimits.filter(valid);
+    const nativeWeek = native.find((entry) => entry.windowDurationMins === 10_080);
+    const logWeek = logged.find((entry) => entry.windowDurationMins === 10_080);
+    const windows = nativeWeek?.resetsAt && logWeek?.resetsAt && nativeWeek.resetsAt !== logWeek.resetsAt
+      ? native
+      : [...native, ...logged];
+    return [300, 10_080].map((duration) => {
+      const window = windows.find((entry) => entry.windowDurationMins === duration);
+      if (!window) return null;
       return {
         remaining: Math.round(codexPlusUsageClamp(100 - window.usedPercent, 0, 100)),
         resetsAt: window.resetsAt,
       };
     });
-    codexPlusUsageRender(codexPlusUsageTurnSnapshot(state.turns.get(state.threadId), Date.now()));
   }
 
   function codexPlusUsageRender(snapshot) {
@@ -3276,7 +3287,7 @@ SOFTWARE.
       codexPlusUsageState.turns.get(codexPlusUsageState.threadId),
       codexPlusUsageState.liveContextByThread.get(codexPlusUsageState.threadId),
     );
-    const quota = codexPlusUsageState.quota;
+    const quota = codexPlusUsageQuotaSnapshot();
     const fingerprint = codexPlusUsageRenderFingerprint(snapshot, context) + "|" + JSON.stringify(quota);
     if (fingerprint !== codexPlusUsageState.lastFingerprint) {
       codexPlusUsageState.lastFingerprint = fingerprint;
@@ -3289,6 +3300,13 @@ SOFTWARE.
       node.dataset.state = snapshot?.completed ? "completed" : "running";
       const remainingLabels = parts.quota.map(({ item, label, value }, index) => {
         const window = quota[index];
+        item.hidden = index === 0 && !window;
+        if (item.hidden) return null;
+        if (!window && quota.some(Boolean)) {
+          value.textContent = text.quotaMissing;
+          item.title = text.quotaMissingTitle(label);
+          return item.title;
+        }
         const percent = window ? `${window.remaining}%` : text.unavailable;
         const remaining = text.quotaRemaining(label, percent);
         const reset = new Date((window?.resetsAt ?? NaN) * 1000);
@@ -3297,7 +3315,7 @@ SOFTWARE.
           ? `${remaining} · ${text.quotaReset(reset.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }))}`
           : remaining;
         return remaining;
-      });
+      }).filter(Boolean);
       node.setAttribute("aria-label", `${text.aria}：${text.speed(speed)}，${text.labels.hitRate} ${hitRate}，${consumption.label} ${consumptionText}，${remainingLabels.join("，")}`);
       codexPlusUsageUpdatePopover(snapshot);
     }
@@ -3332,7 +3350,6 @@ SOFTWARE.
         codexPlusUsageState.historyThreadId = "";
         codexPlusUsageState.historySamples = [];
         codexPlusUsageState.logLimits = [];
-        if (!codexPlusUsageState.nativeLimits) codexPlusUsageState.quota = [null, null];
         codexPlusUsageState.historyFetchedAt = 0;
         codexPlusUsageState.historyLoading = false;
         codexPlusUsageState.historyError = "";
