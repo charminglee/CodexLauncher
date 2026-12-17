@@ -1,135 +1,243 @@
 #![windows_subsystem = "windows"]
 
+use std::collections::HashMap;
+use std::env;
 use std::fs;
+use std::io::Write;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use tungstenite::{Message, WebSocket};
+use tungstenite::Message;
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::core::w;
 
 mod desktop;
+mod usage;
 
 #[cfg(test)]
 mod tests;
 
+fn log(message: &str) {
+    if let Ok(exe) = env::current_exe()
+        && let Ok(mut file) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(exe.with_extension("log"))
+    {
+        let _ = write!(file, "{message}\r\n");
+    }
+}
+
 fn main() -> ExitCode {
-    let Ok(exe) = std::env::current_exe() else {
+    if let Err(error) = run() {
+        log(&format!("{error:#}"));
         return ExitCode::FAILURE;
-    };
-    let result = run(exe.parent().unwrap());
-    let log = exe.with_extension("log");
-    let message = match &result {
-        Ok(message) => message.clone(),
-        Err(error) => format!("{error:#}"),
-    };
-    let _ = fs::write(log, format!("{message}\r\n"));
-    if result.is_ok() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
     }
+    ExitCode::SUCCESS
 }
 
-fn run(root: &Path) -> Result<String> {
-    let directory = root.join("plugins");
-    fs::create_dir_all(&directory)?;
-    let mut plugins = Vec::new();
-    for entry in fs::read_dir(directory)? {
-        let path = entry?.path();
-        if path.is_file() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("js")) {
-            plugins.push(path);
+fn run() -> Result<()> {
+    // 互斥体句柄由系统在进程结束时释放。
+    unsafe {
+        let _mutex = CreateMutexW(None, false, w!("Local\\CodexLauncher.Resident"))?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return desktop::launch(None);
         }
     }
-    if plugins.is_empty() {
-        desktop::launch(None)?;
-        return Ok("已启动 Codex，plugins 目录中没有 JS 插件。".into());
-    }
-    plugins.sort_by_cached_key(|path| path.to_string_lossy().to_lowercase());
-    let mut socket = connect()?;
-    let mut errors = Vec::new();
-    for (i, path) in plugins.iter().enumerate() {
-        let name = path.file_name().unwrap().to_string_lossy();
-        let result = fs::read_to_string(path)
-            .map_err(anyhow::Error::from)
-            .and_then(|source| inject(&mut socket, i + 1, &name, &source));
-        if let Err(error) = result {
-            errors.push(format!("{name}: {error:#}"));
-        }
-    }
-    let _ = socket.close(None);
-    ensure!(errors.is_empty(), "{}", errors.join("\r\n"));
-    Ok(format!("已处理 {} 个插件，同一页面不重复加载。", plugins.len()))
-}
-
-fn connect() -> Result<WebSocket<TcpStream>> {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins");
+    let home = match env::var_os("CODEX_HOME") {
+        Some(home) => PathBuf::from(home),
+        None => PathBuf::from(env::var_os("USERPROFILE").context("缺少 USERPROFILE")?).join(".codex"),
+    };
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .proxy(None)
         .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(2)))
         .build()
         .into();
-    for port in desktop::ports(None)? {
-        if let Ok(socket) = open_page(&agent, port) {
-            return Ok(socket);
-        }
-    }
-    if desktop::running()? {
+    let port = if desktop::running()? {
+        let existing = desktop::ports(None)?.into_iter().find(|p| pages(&agent, *p).is_ok());
         desktop::launch(None)?;
-        bail!("Codex 已在运行，未找到可连接的主页面。请完全退出 Codex 后重新运行启动器。");
-    }
-    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port();
-    desktop::launch(Some(port))?;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut last = None;
-    while Instant::now() < deadline {
+        existing.context("Codex 已在运行且未开启调试端口。请完全退出 Codex 后从 Launcher 启动。")?
+    } else {
+        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port();
+        desktop::launch(Some(port))?;
+        port
+    };
+    let mut workers: HashMap<String, thread::JoinHandle<()>> = HashMap::new();
+    let mut connected = false;
+    log("等待 Codex 主页面连接。");
+    let start = Instant::now();
+    loop {
+        workers.retain(|_, worker| !worker.is_finished());
         if !desktop::ports(Some(port))?.is_empty() {
-            match open_page(&agent, port) {
-                Ok(socket) => return Ok(socket),
-                Err(error) => last = Some(error),
+            connected = true;
+            if let Ok(ids) = pages(&agent, port) {
+                for id in ids {
+                    if workers.contains_key(&id) {
+                        continue;
+                    }
+                    let target = id.clone();
+                    let home = home.clone();
+                    let directory = directory.clone();
+                    workers.insert(
+                        id,
+                        thread::spawn(move || {
+                            if let Err(error) = serve(port, &target, &home, &directory) {
+                                log(&format!("页面连接结束：{error}"));
+                            }
+                        }),
+                    );
+                }
+            }
+        } else if connected || start.elapsed() > Duration::from_secs(3) {
+            if !desktop::running()? {
+                log("Codex 已退出。");
+                return Ok(());
+            }
+            if !connected && start.elapsed() > Duration::from_secs(30) {
+                bail!("未检测到 Codex 调试端口。");
             }
         }
-        thread::sleep(Duration::from_millis(250));
+        thread::sleep(Duration::from_millis(if connected { 2000 } else { 250 }));
     }
-    if let Some(error) = last {
-        return Err(error.context("未连接到 Codex 主页面"));
-    }
-    bail!("未检测到 Codex 调试端口。如果 Codex 已在运行，请完全退出后重新运行启动器。")
 }
 
-fn open_page(agent: &ureq::Agent, port: u16) -> Result<WebSocket<TcpStream>> {
+fn pages(agent: &ureq::Agent, port: u16) -> Result<Vec<String>> {
     let body = agent
         .get(format!("http://127.0.0.1:{port}/json/list"))
         .call()?
         .body_mut()
         .read_to_vec()?;
     let pages: Vec<Value> = serde_json::from_slice(&body)?;
-    let target = pages
+    Ok(pages
         .iter()
-        .find(|page| {
-            let url = page["url"].as_str().unwrap_or_default().to_ascii_lowercase();
-            page["type"] == "page"
+        .filter_map(|page| {
+            let url = page["url"].as_str()?.to_ascii_lowercase();
+            let id = page["id"].as_str()?;
+            (page["type"] == "page"
                 && url.split(['?', '#']).next() == Some("app://-/index.html")
                 && !["avatar-overlay", "quick-chat", "spotlight"]
                     .iter()
                     .any(|s| url.contains(s))
+                && !id.is_empty()
+                && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+            .then(|| id.to_owned())
         })
-        .context("未找到 app://-/index.html")?;
-    let id = target["id"].as_str().context("页面缺少 ID")?;
-    ensure!(!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+        .collect())
+}
+
+fn serve(port: u16, id: &str, home: &Path, directory: &Path) -> Result<()> {
     let timeout = Duration::from_secs(5);
     let stream = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), timeout)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
-    let (socket, _) = tungstenite::client(format!("ws://127.0.0.1:{port}/devtools/page/{id}"), stream)?;
-    Ok(socket)
+    let (mut socket, _) = tungstenite::client(format!("ws://127.0.0.1:{port}/devtools/page/{id}"), stream)?;
+    socket.get_mut().set_read_timeout(None)?;
+    let mut usage = usage::Usage::default();
+    let mut seq = 0;
+    let mut pending = HashMap::new();
+    let mut initialize = true;
+    loop {
+        let first = seq == 0;
+        let mut send = |method: &str, params: Value, label: &str| -> Result<()> {
+            seq += 1;
+            socket.send(Message::text(
+                json!({"id":seq, "method":method, "params":params}).to_string(),
+            ))?;
+            pending.insert(seq, label.to_owned());
+            Ok(())
+        };
+        if initialize {
+            if first {
+                send("Runtime.enable", json!({}), "Runtime.enable")?;
+                send("Page.enable", json!({}), "Page.enable")?;
+                send(
+                    "Runtime.addBinding",
+                    json!({"name":"__launcherUsage"}),
+                    "Runtime.addBinding",
+                )?;
+            }
+            let mut plugins = Vec::new();
+            for entry in fs::read_dir(directory)? {
+                let path = entry?.path();
+                if path.is_file() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("js")) {
+                    plugins.push(path);
+                }
+            }
+            plugins.sort_by_cached_key(|p| p.to_string_lossy().to_lowercase());
+            let mut evaluate = |name: &str, source: &str| -> Result<()> {
+                send(
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": expression(name, source)?,
+                        "awaitPromise": true,
+                        "returnByValue": true
+                    }),
+                    name,
+                )
+            };
+            evaluate("bridge", include_str!("bridge.js"))?;
+            for path in plugins {
+                let name = path.file_name().unwrap().to_string_lossy();
+                match fs::read_to_string(&path) {
+                    Ok(source) => evaluate(&name, &source)?,
+                    Err(error) => log(&format!("{name}: {error}")),
+                }
+            }
+            initialize = false;
+        }
+        let Message::Text(text) = socket.read()? else { continue };
+        let event: Value = serde_json::from_str(&text)?;
+        if let Some(id) = event["id"].as_u64() {
+            if let Some(label) = pending.remove(&id) {
+                if let Some(error) = event.get("error").or_else(|| event["result"].get("exceptionDetails")) {
+                    log(&format!("{label}: {error}"));
+                } else if label.ends_with(".js") {
+                    log(&format!("已加载 {label}"));
+                }
+            }
+            continue;
+        }
+        let params = &event["params"];
+        match event["method"].as_str() {
+            Some("Page.domContentEventFired") => initialize = true,
+            Some("Runtime.bindingCalled") if params["name"] == "__launcherUsage" => {
+                let Some(payload) = params["payload"].as_str().filter(|p| p.len() <= 512) else {
+                    continue;
+                };
+                let Ok(request) = serde_json::from_str::<Value>(payload) else {
+                    continue;
+                };
+                let Some(key) = request["id"].as_str() else { continue };
+                let route = request["route"].as_str().unwrap_or_default();
+                let session = request["session_id"].as_str().unwrap_or_default();
+                let result = usage
+                    .query(home, route, session)
+                    .unwrap_or_else(|e| json!({"error":e.to_string()}));
+                let response = format!(
+                    "location.protocol === 'app:' && location.host === '-' && location.pathname === '/index.html' && window.codexLauncher?.receive({}, {})",
+                    json!(key),
+                    result
+                );
+                seq += 1;
+                socket.send(Message::text(
+                    json!({"id": seq, "method":"Runtime.evaluate", "params":{"expression":response}}).to_string(),
+                ))?;
+            },
+            _ => {},
+        }
+    }
 }
 
-fn inject(socket: &mut WebSocket<TcpStream>, id: usize, name: &str, source: &str) -> Result<()> {
-    let expression = format!(
+fn expression(name: &str, source: &str) -> Result<String> {
+    Ok(format!(
         r#"(async () => {{
     if (location.protocol !== 'app:' || location.host !== '-' || location.pathname !== '/index.html')
         throw Error('Unexpected page');
@@ -150,29 +258,5 @@ fn inject(socket: &mut WebSocket<TcpStream>, id: usize, name: &str, source: &str
 }})()"#,
         serde_json::to_string(name)?,
         source
-    );
-    let request = json!({
-        "id": id,
-        "method": "Runtime.evaluate",
-        "params": {"expression": expression, "awaitPromise": true, "returnByValue": true}
-    });
-    socket.send(Message::text(request.to_string()))?;
-    loop {
-        let Message::Text(text) = socket.read()? else { continue };
-        let reply: Value = serde_json::from_str(&text)?;
-        if reply["id"] != id {
-            continue;
-        }
-        if let Some(error) = reply.get("error") {
-            bail!("{error}");
-        }
-        if let Some(error) = reply["result"].get("exceptionDetails") {
-            bail!(
-                "{}",
-                error["exception"]["description"].as_str().unwrap_or("脚本执行失败")
-            );
-        }
-        ensure!(reply["result"]["result"].is_object(), "无效的 CDP 响应");
-        return Ok(());
-    }
+    ))
 }
