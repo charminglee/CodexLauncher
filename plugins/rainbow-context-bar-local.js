@@ -34,7 +34,7 @@ SOFTWARE.
   style.id = `codex-plus-ext-${id}-style`;
   style.setAttribute('data-codex-plus-ext', id);
   style.textContent = `
-    [data-composer-trailing-controls] span:has(> ${target}) {
+    [data-composer-trailing-controls] span:has(> span[role="img"] > ${marker}) {
       container: rainbow-meter / inline-size;
       width: ${width + 32}px;
       min-width: 16px;
