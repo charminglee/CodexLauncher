@@ -1,7 +1,7 @@
 use std::net::Ipv4Addr;
 
 use anyhow::{Result, ensure};
-use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, WIN32_ERROR};
+use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME, WIN32_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
 };
@@ -10,8 +10,12 @@ use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+use windows::Win32::System::RestartManager::{
+    CCH_RM_SESSION_KEY, RM_UNIQUE_PROCESS, RmEndSession, RmRegisterResources, RmShutdown, RmStartSession,
+};
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Shell::{AO_NONE, ApplicationActivationManager, IApplicationActivationManager};
 use windows::core::{HSTRING, PWSTR};
@@ -35,7 +39,7 @@ pub fn launch(port: Option<u16>) -> Result<()> {
     Ok(())
 }
 
-pub fn running() -> Result<bool> {
+pub fn instances() -> Result<Vec<RM_UNIQUE_PROCESS>> {
     let mut entry = PROCESSENTRY32W {
         dwSize: size_of::<PROCESSENTRY32W>() as u32,
         ..Default::default()
@@ -43,42 +47,78 @@ pub fn running() -> Result<bool> {
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)?;
         let mut next = Process32FirstW(snapshot, &mut entry);
-        let mut found = false;
+        let mut processes = Vec::new();
         while next.is_ok() {
             let name = entry.szExeFile.split(|&ch| ch == 0).next().unwrap();
             let name = String::from_utf16_lossy(name);
             if (name.eq_ignore_ascii_case("ChatGPT.exe") || name.eq_ignore_ascii_case("Codex.exe"))
-                && is_desktop(entry.th32ProcessID)
+                && let Some(process) = identity(entry.th32ProcessID)
             {
-                found = true;
-                break;
+                processes.push((process, entry.th32ParentProcessID));
             }
             next = Process32NextW(snapshot, &mut entry);
         }
         CloseHandle(snapshot)?;
-        Ok(found)
+        Ok(processes
+            .iter()
+            .filter_map(|(process, parent)| {
+                (!processes.iter().any(|(other, _)| other.dwProcessId == *parent)).then_some(*process)
+            })
+            .collect())
     }
 }
 
-fn is_desktop(pid: u32) -> bool {
+fn identity(pid: u32) -> Option<RM_UNIQUE_PROCESS> {
+    let mut session = 0;
+    let mut current = 0;
+    let mut created = FILETIME::default();
     let mut name = [0; 128];
     let mut size = name.len() as u32;
     let mut path = [0; 1024];
     let mut len = path.len() as u32;
     unsafe {
-        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return false;
-        };
+        ProcessIdToSessionId(std::process::id(), &mut current).ok()?;
+        ProcessIdToSessionId(pid, &mut session).ok()?;
+        if session != current {
+            return None;
+        }
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let valid = GetPackageFamilyName(handle, &mut size, Some(PWSTR(name.as_mut_ptr()))).is_ok()
             && String::from_utf16_lossy(&name[..size as usize - 1]) == FAMILY
-            && QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut len).is_ok();
+            && QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut len).is_ok()
+            && GetProcessTimes(
+                handle,
+                &mut created,
+                &mut FILETIME::default(),
+                &mut FILETIME::default(),
+                &mut FILETIME::default(),
+            )
+            .is_ok();
         let _ = CloseHandle(handle);
         if !valid {
-            return false;
+            return None;
         }
     }
     let path = String::from_utf16_lossy(&path[..len as usize]).to_ascii_lowercase();
-    path.ends_with(r"\app\chatgpt.exe") || path.ends_with(r"\app\codex.exe")
+    (path.ends_with(r"\app\chatgpt.exe") || path.ends_with(r"\app\codex.exe")).then_some(RM_UNIQUE_PROCESS {
+        dwProcessId: pid,
+        ProcessStartTime: created,
+    })
+}
+
+pub fn shutdown(process: RM_UNIQUE_PROCESS) -> Result<()> {
+    let mut session = 0;
+    let mut key = [0; CCH_RM_SESSION_KEY as usize + 1];
+    unsafe {
+        RmStartSession(&mut session, None, PWSTR(key.as_mut_ptr())).ok()?;
+        // 以 PID 和创建时间限定旧实例，不强制终止拒绝退出的进程。
+        let result = RmRegisterResources(session, None, Some(&[process]), None)
+            .ok()
+            .and_then(|_| RmShutdown(session, 0, None).ok());
+        let _ = RmEndSession(session);
+        result?;
+    }
+    Ok(())
 }
 
 pub fn ports(expected: Option<u16>) -> Result<Vec<u16>> {
@@ -111,7 +151,7 @@ pub fn ports(expected: Option<u16>) -> Result<Vec<u16>> {
             let port = u16::from_be(row.dwLocalPort as u16);
             (row.dwLocalAddr.to_ne_bytes() == Ipv4Addr::LOCALHOST.octets()
                 && expected.is_none_or(|p| p == port)
-                && is_desktop(row.dwOwningPid))
+                && identity(row.dwOwningPid).is_some())
             .then_some(port)
         })
         .collect())

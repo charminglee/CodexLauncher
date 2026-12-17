@@ -49,7 +49,10 @@ fn run() -> Result<()> {
         SetCurrentProcessExplicitAppUserModelID(&desktop::app_id())?;
         let _mutex = CreateMutexW(None, false, w!("Local\\CodexLauncher.Resident"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            return desktop::launch(None);
+            if !desktop::ports(None)?.is_empty() {
+                desktop::launch(None)?;
+            }
+            return Ok(());
         }
     }
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins");
@@ -63,15 +66,7 @@ fn run() -> Result<()> {
         .timeout_global(Some(Duration::from_secs(2)))
         .build()
         .into();
-    let port = if desktop::running()? {
-        let existing = desktop::ports(None)?.into_iter().find(|p| pages(&agent, *p).is_ok());
-        desktop::launch(None)?;
-        existing.context("Codex 已在运行且未开启调试端口。请完全退出 Codex 后从 Launcher 启动。")?
-    } else {
-        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port();
-        desktop::launch(Some(port))?;
-        port
-    };
+    let port = connect_or_restart(&agent)?;
     let mut workers: HashMap<String, thread::JoinHandle<()>> = HashMap::new();
     let mut connected = false;
     log("等待 Codex 主页面连接。");
@@ -99,7 +94,7 @@ fn run() -> Result<()> {
                 }
             }
         } else if connected || start.elapsed() > Duration::from_secs(3) {
-            if !desktop::running()? {
+            if desktop::instances()?.is_empty() {
                 log("Codex 已退出。");
                 return Ok(());
             }
@@ -109,6 +104,47 @@ fn run() -> Result<()> {
         }
         thread::sleep(Duration::from_millis(if connected { 2000 } else { 250 }));
     }
+}
+
+fn connect_or_restart(agent: &ureq::Agent) -> Result<u16> {
+    let original = desktop::instances()?;
+    if !original.is_empty() {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(port) = desktop::ports(None)?.into_iter().find(|p| pages(agent, *p).is_ok()) {
+                desktop::launch(None)?;
+                return Ok(port);
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let current = desktop::instances()?;
+    if !current.is_empty() {
+        let [process] = original.as_slice() else {
+            bail!("Codex 实例数量发生变化或存在多个实例，已取消自动重启。");
+        };
+        if current != original {
+            bail!("Codex 实例已变更，已取消自动重启。");
+        }
+        log("Codex 未开放调试端口，正在自动重启。");
+        desktop::shutdown(*process).context("Codex 未能正常退出，已取消自动重启")?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !desktop::instances()?.is_empty() {
+            if Instant::now() >= deadline {
+                bail!("等待 Codex 退出超时，已取消自动重启。");
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+    }
+    let port = listener.local_addr()?.port();
+    drop(listener);
+    desktop::launch(Some(port))?;
+    Ok(port)
 }
 
 fn pages(agent: &ureq::Agent, port: u16) -> Result<Vec<String>> {
