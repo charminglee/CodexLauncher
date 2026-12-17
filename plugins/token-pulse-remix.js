@@ -213,7 +213,7 @@ SOFTWARE.
         },
         calls: (value) => value + "次",
         rounds: (value) => value + "轮",
-        wan: (value) => value + "万",
+        chartTokens: (tokens) => tokens / 10_000 + "万",
         seconds: "秒",
         minutes: "分",
         unavailable: "--",
@@ -280,7 +280,7 @@ SOFTWARE.
       },
       calls: (value) => value + (value === 1 ? " call" : " calls"),
       rounds: (value) => value + (value === 1 ? " turn" : " turns"),
-      wan: (value) => (value * 10) + "k",
+      chartTokens: (tokens) => tokens / 1_000 + "k",
       seconds: "s",
       minutes: "min",
       unavailable: "--",
@@ -414,7 +414,7 @@ SOFTWARE.
       .codex-plus-throughput-turn-slash{color:#554e70;margin:0 1px;font-weight:700}
       .codex-plus-throughput-turn-round{color:#cbd5e1;font-weight:700;font-variant-numeric:tabular-nums}
       .codex-plus-throughput-turn-total{color:#fff;font-weight:700;font-variant-numeric:tabular-nums}
-      .codex-plus-throughput-top{display:flex;align-items:baseline;justify-content:space-between;width:100%;padding:0 1px 7px;font-size:11.04px;line-height:1;white-space:nowrap}
+      .codex-plus-throughput-top{display:flex;flex-wrap:wrap;gap:4px;align-items:baseline;justify-content:space-between;box-sizing:border-box;width:100%;padding:0 1px 7px;font-size:11.04px;line-height:1;white-space:nowrap}
       .codex-plus-throughput-top-segment{display:flex;align-items:baseline;gap:1.5px;font-variant-numeric:tabular-nums}
       .codex-plus-throughput-top-label{font-weight:700}
       .codex-plus-throughput-top-segment:nth-child(1) .codex-plus-throughput-top-label{color:#fbbf24}
@@ -2841,15 +2841,11 @@ SOFTWARE.
     return { top, mid: top / 2 };
   }
 
-  function codexPlusUsageWanNumber(value) {
-    const wan = Math.max(0, value) / 10000;
-    return Math.round(wan * (wan >= 10 ? 100 : 10)) / (wan >= 10 ? 100 : 10);
-  }
-
-  function codexPlusUsageFormatWan(value) {
+  function codexPlusUsageFormatChartTokens(value) {
     const text = codexPlusUsageText();
     if (!Number.isFinite(value)) return text.unavailable;
-    return text.wan(codexPlusUsageWanNumber(value));
+    const step = value >= 100_000 ? 100 : 1_000;
+    return text.chartTokens(Math.round(Math.max(0, value) / step) * step);
   }
 
   function codexPlusUsageTopCalls(samples, snapshot, liveTurnId = "", now = Date.now()) {
@@ -2883,7 +2879,7 @@ SOFTWARE.
     for (let index = 0; index < 3; index += 1) {
       const item = rankedCalls[index];
       const number = index + 1;
-      parts.fields["top" + number + "Tokens"].textContent = item ? codexPlusUsageFormatWan(item.tokens) : text.unavailable;
+      parts.fields["top" + number + "Tokens"].textContent = item ? codexPlusUsageFormatChartTokens(item.tokens) : text.unavailable;
     }
     const calls = codexPlusUsageChartCalls(
       codexPlusUsageState.historySamples,
@@ -2895,8 +2891,8 @@ SOFTWARE.
     const scale = codexPlusUsageChartScale(
       renderedCalls.reduce((maximum, item) => Math.max(maximum, item.tokens), 0),
     );
-    parts.fields.yTop.textContent = codexPlusUsageFormatWan(scale.top);
-    parts.fields.yMid.textContent = codexPlusUsageFormatWan(scale.mid);
+    parts.fields.yTop.textContent = codexPlusUsageFormatChartTokens(scale.top);
+    parts.fields.yMid.textContent = codexPlusUsageFormatChartTokens(scale.mid);
     const topIds = [rankedCalls[0]?.id, rankedCalls[1]?.id, rankedCalls[2]?.id];
     for (let index = 0; index < renderCount; index += 1) {
       const item = renderedCalls[index] || null;
@@ -2913,7 +2909,7 @@ SOFTWARE.
       ref.col.className = classes.join(" ");
       ref.col.dataset.empty = item ? "false" : "true";
       const summary = item
-        ? codexPlusUsageFormatWan(item.tokens)
+        ? codexPlusUsageFormatChartTokens(item.tokens)
         : "";
       ref.tooltip.textContent = summary;
       ref.col.title = summary;
