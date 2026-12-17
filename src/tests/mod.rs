@@ -130,3 +130,35 @@ fn usage_tracks_incremental_writes_and_restricts_routes() -> Result<()> {
     assert_eq!(usage.query(&home, live, SESSION)?["samples"], 0);
     Ok(())
 }
+
+#[test]
+fn hot_reload_tracks_stable_changes_without_page_events() -> Result<()> {
+    let directory = fixture("hot-reload")?;
+    let path = directory.join("demo.js");
+    fs::write(&path, "window.version = 1")?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let port = listener.local_addr()?.port();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut socket = tungstenite::accept(stream).unwrap();
+        let mut read = || {
+            let request: Value = serde_json::from_str(&socket.read().unwrap().into_text().unwrap()).unwrap();
+            request["params"]["expression"].as_str().unwrap_or_default().to_owned()
+        };
+        for _ in 0..4 {
+            read();
+        }
+        assert!(read().contains("window.version = 1"));
+        fs::write(&path, "window.version = 222").unwrap();
+        assert!(read().contains("window.version = 222"));
+        fs::remove_file(&path).unwrap();
+        assert!(read().ends_with(r#"("demo.js", null)"#));
+        fs::write(&path, "window.version = 3").unwrap();
+        assert!(read().contains("window.version = 3"));
+        socket.close(None).unwrap();
+    });
+    let _ = serve(port, "main", &directory, &directory);
+    server.join().unwrap();
+    Ok(())
+}

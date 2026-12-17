@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -19,6 +19,7 @@ use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows::core::w;
 
 mod desktop;
+mod plugins;
 mod usage;
 
 #[cfg(test)]
@@ -66,7 +67,14 @@ fn run() -> Result<()> {
         .timeout_global(Some(Duration::from_secs(2)))
         .build()
         .into();
-    let port = connect_or_restart(&agent)?;
+    let port = if env::args_os().nth(1).is_some_and(|arg| arg == "--attach") {
+        desktop::ports(None)?
+            .into_iter()
+            .find(|p| pages(&agent, *p).is_ok())
+            .context("没有可连接的 Codex 调试端口。")?
+    } else {
+        connect_or_restart(&agent)?
+    };
     let mut workers: HashMap<String, thread::JoinHandle<()>> = HashMap::new();
     let mut connected = false;
     log("等待 Codex 主页面连接。");
@@ -177,7 +185,10 @@ fn serve(port: u16, id: &str, home: &Path, directory: &Path) -> Result<()> {
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     let (mut socket, _) = tungstenite::client(format!("ws://127.0.0.1:{port}/devtools/page/{id}"), stream)?;
-    socket.get_mut().set_read_timeout(None)?;
+    let interval = Duration::from_millis(500);
+    socket.get_mut().set_read_timeout(Some(interval))?;
+    let mut plugins = plugins::Watcher::default();
+    let mut next_scan = Instant::now();
     let mut usage = usage::Usage::default();
     let mut seq = 0;
     let mut pending = HashMap::new();
@@ -192,7 +203,8 @@ fn serve(port: u16, id: &str, home: &Path, directory: &Path) -> Result<()> {
             pending.insert(seq, label.to_owned());
             Ok(())
         };
-        if initialize {
+        if initialize || Instant::now() >= next_scan {
+            next_scan = Instant::now() + interval;
             if first {
                 send("Runtime.enable", json!({}), "Runtime.enable")?;
                 send("Page.enable", json!({}), "Page.enable")?;
@@ -202,43 +214,42 @@ fn serve(port: u16, id: &str, home: &Path, directory: &Path) -> Result<()> {
                     "Runtime.addBinding",
                 )?;
             }
-            let mut plugins = Vec::new();
-            for entry in fs::read_dir(directory)? {
-                let path = entry?.path();
-                if path.is_file() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("js")) {
-                    plugins.push(path);
-                }
-            }
-            plugins.sort_by_cached_key(|p| p.to_string_lossy().to_lowercase());
-            let mut evaluate = |name: &str, source: &str| -> Result<()> {
+            let mut evaluate = |name: &str, source: Option<&str>| -> Result<()> {
                 send(
                     "Runtime.evaluate",
                     json!({
-                        "expression": expression(name, source)?,
+                        "expression": plugins::expression(name, source)?,
                         "awaitPromise": true,
                         "returnByValue": true
                     }),
                     name,
                 )
             };
-            evaluate("bridge", include_str!("bridge.js"))?;
-            for path in plugins {
-                let name = path.file_name().unwrap().to_string_lossy();
-                match fs::read_to_string(&path) {
-                    Ok(source) => evaluate(&name, &source)?,
-                    Err(error) => log(&format!("{name}: {error}")),
-                }
+            if initialize {
+                evaluate("bridge", Some(include_str!("bridge.js")))?;
             }
+            plugins.scan(directory, initialize, evaluate)?;
             initialize = false;
         }
-        let Message::Text(text) = socket.read()? else { continue };
+        let text = match socket.read() {
+            Ok(Message::Text(text)) => text,
+            Ok(_) => continue,
+            Err(tungstenite::Error::Io(error))
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+            {
+                continue;
+            },
+            Err(error) => return Err(error.into()),
+        };
         let event: Value = serde_json::from_str(&text)?;
         if let Some(id) = event["id"].as_u64() {
             if let Some(label) = pending.remove(&id) {
                 if let Some(error) = event.get("error").or_else(|| event["result"].get("exceptionDetails")) {
                     log(&format!("{label}: {error}"));
-                } else if label.ends_with(".js") {
-                    log(&format!("已加载 {label}"));
+                } else if label != "bridge"
+                    && let Some(action) = event["result"]["result"]["value"].as_str()
+                {
+                    log(&format!("{action} {label}"));
                 }
             }
             continue;
@@ -272,29 +283,4 @@ fn serve(port: u16, id: &str, home: &Path, directory: &Path) -> Result<()> {
             _ => {},
         }
     }
-}
-
-fn expression(name: &str, source: &str) -> Result<String> {
-    Ok(format!(
-        r#"(async () => {{
-    if (location.protocol !== 'app:' || location.host !== '-' || location.pathname !== '/index.html')
-        throw Error('Unexpected page');
-    const loaded = window[Symbol.for('CodexLauncher.loaded')] ??= new Set();
-    const key = {};
-    if (loaded.has(key)) return;
-    loaded.add(key);
-    try {{
-        if (document.readyState === 'loading')
-            await new Promise(resolve => document.addEventListener('DOMContentLoaded', () => resolve(), {{once:true}}));
-        await (async () => {{
-{}
-        }})();
-    }} catch (error) {{
-        loaded.delete(key);
-        throw error;
-    }}
-}})()"#,
-        serde_json::to_string(name)?,
-        source
-    ))
 }

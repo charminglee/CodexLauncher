@@ -151,14 +151,18 @@ SOFTWARE.
       if (!disposed) refresh();
     });
   });
-  observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['aria-label'] });
-  refresh();
-  window.addEventListener("pagehide", (event) => {
-    if (event.persisted) return;
+
+  function dispose(event) {
+    if (event?.persisted || disposed) return;
+    window.removeEventListener('pagehide', dispose);
     disposed = true;
     observer.disconnect();
     for (const meter of meters.values()) meter.root.remove();
     meters.clear();
     style.remove();
-  });
+  }
+  window.addEventListener('pagehide', dispose);
+  if (typeof onDispose === 'function') onDispose(dispose);
+  observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['aria-label'] });
+  refresh();
 })();

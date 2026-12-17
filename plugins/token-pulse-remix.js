@@ -3516,4 +3516,10 @@ SOFTWARE.
 
 
   window.__codexPlusThroughputStatusLineRuntime = runtime;
+  if (typeof onDispose === "function") onDispose(() => {
+    if (window.__codexPlusThroughputStatusLineRuntime !== runtime) return;
+    runtime.dispose();
+    document.getElementById(codexPlusUsageStyleId)?.remove();
+    delete window.__codexPlusThroughputStatusLineRuntime;
+  });
 })();
