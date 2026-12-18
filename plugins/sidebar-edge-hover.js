@@ -1,5 +1,6 @@
 (() => {
   const edgeWidthPx = 50;
+  const fallbackHeaderHeightPx = 110;
   const trigger = 'button[data-app-shell-sidebar-trigger][aria-controls="app-shell-sidebar"]';
   const controller = new AbortController();
   const options = { capture: true, passive: true, signal: controller.signal };
@@ -22,11 +23,16 @@
       leave();
       return;
     }
-    if (hovered?.isConnected || !(event.target instanceof Element)) return;
-    if (event.target.closest(trigger + ', [data-app-shell-floating-left-panel]')) return;
-
+    if (!(event.target instanceof Element)) return;
     const frame = event.target.closest('[data-app-shell-sidebar-open="false"]');
-    const button = frame?.querySelector(trigger + '[aria-expanded="false"]:enabled');
+    const header = frame?.querySelector('[data-app-shell-titlebar]');
+    if (!frame || event.clientY < (header?.getBoundingClientRect().bottom || fallbackHeaderHeightPx / window.devicePixelRatio)) {
+      leave();
+      return;
+    }
+    if (hovered?.isConnected || event.target.closest(trigger + ', [data-app-shell-floating-left-panel]')) return;
+
+    const button = frame.querySelector(trigger + '[aria-expanded="false"]:enabled');
     if (!button?.checkVisibility() || button.closest('[inert]')) return;
     hovered = button;
     // React 从冒泡的 pointerover / pointerout 派发 onPointerEnter / onPointerLeave。
