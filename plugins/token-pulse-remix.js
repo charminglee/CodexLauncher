@@ -27,9 +27,9 @@ SOFTWARE.
   /**
    * 输入框下方吞吐状态栏。
    *
-   * 主指标按自有口径：本轮输出 token 除以扣除首 token 等待与工具执行后的模型窗口。
+   * 主指标为上一次模型请求的输出 token 数除以该次解码时长。
    * 平均速度按已结算有效调用的 token 总量除以解码总时长，按 token 与时长加权。
-   * 数据来自 Codex app-server 的本地通知，不读取会话正文，也不请求服务商：
+   * 优先读取 Magpie 的单次请求耗时与首 token 等待时间，缺失时使用 Codex 本地通知：
    * - 首个非空助手或推理增量为首 token 时间；
    * - 首个输出 delta 开始解码，工具开始或消息完成时结束解码区间；
    * - token 用量通知与刚结束的解码区间配对结算，通知延迟不计入时长；
@@ -44,7 +44,7 @@ SOFTWARE.
   const codexPlusUsageStatusLineId = "codex-plus-throughput-statusline";
   const codexPlusUsagePopoverId = "codex-plus-throughput-popover";
   const codexPlusUsageStyleId = "codex-plus-throughput-statusline-style";
-  const codexPlusUsageVersion = 47;
+  const codexPlusUsageVersion = 49;
   const codexPlusUsageThemeKey = "tokenlens-theme";
   const codexPlusUsageGlobalApiKey = "__codexDailyTokenUsage";
   const codexPlusUsageDailyLedgerKey = "tokenlens-daily-usage";
@@ -52,7 +52,7 @@ SOFTWARE.
   const codexPlusUsageDailyLedgerMaxDays = 60;
   const codexPlusUsageMagpieUsageUrl = "http://127.0.0.1:3425/v1/magpie/usage/requests?period=7d&agent=codex&limit=1";
   const codexPlusUsageMagpieTodayUsageUrl = "http://127.0.0.1:3425/v1/magpie/usage/requests?period=today&agent=codex&limit=1";
-  const codexPlusUsageMagpieTaskUsageUrlPrefix = "http://127.0.0.1:3425/v1/magpie/usage/requests?period=7d&agent=codex&limit=1&q=";
+  const codexPlusUsageMagpieTaskUsageUrlPrefix = "http://127.0.0.1:3425/v1/magpie/usage/requests?period=7d&agent=codex&limit=10&q=";
   const codexPlusUsageMagpieRefreshMs = 2000;
   const codexPlusUsageMagpieRetryMaxMs = 30000;
   const codexPlusUsageMagpieTimeoutMs = 3000;
@@ -66,8 +66,7 @@ SOFTWARE.
   const codexPlusUsagePopoverHideMs = 120;
   // 模型真实峰值约 400 tok/s，仪表盘满偏刻度按此对齐。
   const codexPlusUsageSpeedPeak = 400;
-  // 用量通常按整次调用回传；短于此门槛的样本多是批量推送，不是持续解码速度。
-  const codexPlusUsageSpeedWindowMs = 3000;
+  // 整轮平均速度排除过短的样本，减少批量推送造成的偏差。
   const codexPlusUsageSpeedMinimumDecodeMs = 1000;
   const codexPlusUsageSpeedMinimumOutputTokens = 30;
   const codexPlusUsageModelItemTypes = new Set([
@@ -133,7 +132,6 @@ SOFTWARE.
     quotaRefreshAt: 0,
     nativeLimits: [],
     logLimits: [],
-    quotaAppServer: null,
     nativeMessageHandler: null,
     nativeViewHandler: null,
     resizeHandler: null,
@@ -160,7 +158,7 @@ SOFTWARE.
         quotaRemaining: (label, value) => `${label} 剩余 ${value}`,
         quotaReset: (time) => `${time} 重置`,
         labels: {
-          title: "吞吐速度",
+          title: "上次请求速度",
           tool: "工具执行",
           toolKinds: {
             memory: "记忆库",
@@ -229,7 +227,7 @@ SOFTWARE.
       quotaRemaining: (label, value) => `${label} remaining ${value}`,
       quotaReset: (time) => `Resets ${time}`,
       labels: {
-        title: "Throughput",
+        title: "Last request speed",
         tool: "Tools",
         toolKinds: {
           memory: "Memory",
@@ -805,7 +803,8 @@ SOFTWARE.
       decodeStartedAt: null,
       decodeMs: 0,
       pendingDecodeMs: 0,
-      pendingOutput: 0,
+      pendingOutput: null,
+      lastCallSpeed: null,
       settledCalls: [],
       activeSkills: [],
       historySeeded: false,
@@ -827,20 +826,22 @@ SOFTWARE.
     turn.decodeMs += duration;
     turn.pendingDecodeMs += duration;
     turn.decodeStartedAt = null;
-    codexPlusUsageSettleCall(turn, at);
+    codexPlusUsageSettleCall(turn);
   }
 
-  // 输出 token 与它的解码时长要成对结算；用量通知晚于调用结束也不会拉低分母。
-  function codexPlusUsageSettleCall(turn, at) {
-    if (!turn || !(turn.pendingDecodeMs > 0) || !(turn.pendingOutput > 0)) return;
-    const call = { output: turn.pendingOutput, decodeMs: turn.pendingDecodeMs };
-    if (Number.isFinite(at)) call.observedAt = at;
-    turn.settledCalls.push(call);
+  // 用量和解码结束通知可能先后到达，缺失的计数或时长不能带入下一次请求。
+  function codexPlusUsageSettleCall(turn) {
+    if (turn.pendingOutput == null || turn.decodeStartedAt != null) return;
+    const output = turn.pendingOutput;
+    const decodeMs = turn.pendingDecodeMs;
+    turn.pendingOutput = null;
+    turn.pendingDecodeMs = 0;
+    turn.lastCallSpeed = codexPlusUsageDecodeSpeed(output, decodeMs);
+    if (turn.lastCallSpeed == null) return;
+    turn.settledCalls.push({ output, decodeMs });
     if (turn.settledCalls.length > codexPlusUsageMaxLiveSamples) {
       turn.settledCalls.splice(0, turn.settledCalls.length - codexPlusUsageMaxLiveSamples);
     }
-    turn.pendingDecodeMs = 0;
-    turn.pendingOutput = 0;
   }
 
   function codexPlusUsageCloseActiveTools(turn, at) {
@@ -1034,6 +1035,7 @@ SOFTWARE.
         return turn;
       }
       let changed = false;
+      const previousOutput = turn.totalOutputSeen;
       let outputDelta = 0;
       const deltas = { input: 0, cached: 0, output: 0, total: 0 };
       for (const [field, seenField, current, lastValue] of samples) {
@@ -1063,11 +1065,10 @@ SOFTWARE.
         );
         const lastCallTokens = previous.total > 0 ? previous.total : outputDelta;
         if (lastCallTokens > 0) turn.lastCallTokens = lastCallTokens;
-        const output = previous.output > 0 ? previous.output : outputDelta;
-        if (output > 0) {
-          turn.pendingOutput += output;
-          codexPlusUsageSettleCall(turn, at);
-        }
+        // 只有累计用量时，首条通知只能建立基准。
+        const hasBaseline = previousOutput != null && current.output >= previousOutput;
+        turn.pendingOutput = usage.last ? previous.output : (hasBaseline ? outputDelta : 0);
+        codexPlusUsageSettleCall(turn);
       }
       turn.skipMatchingUsage = false;
       turn.lastHistorySample = null;
@@ -1093,36 +1094,13 @@ SOFTWARE.
     return outputTokens > 0 && decodeMs > 0 ? outputTokens / (decodeMs / 1000) : null;
   }
 
-  function codexPlusUsageSettledSpeed(calls, now = null, windowMs = 0) {
-    const valid = [];
-    for (const call of Array.isArray(calls) ? calls : []) {
-      const tokens = codexPlusUsageNumber(call?.output);
-      const duration = codexPlusUsageNumber(call?.decodeMs);
-      if (tokens < codexPlusUsageSpeedMinimumOutputTokens
-          || duration < codexPlusUsageSpeedMinimumDecodeMs) {
-        continue;
-      }
-      const rate = codexPlusUsageDecodeSpeed(tokens, duration);
-      if (rate == null || rate > codexPlusUsageSpeedPeak) continue;
-      valid.push({
-        output: tokens,
-        decodeMs: duration,
-        observedAt: Number.isFinite(call?.observedAt) ? call.observedAt : null,
-      });
-    }
-    if (!valid.length) return null;
-    let selected = valid;
-    if (Number.isFinite(now) && windowMs > 0) {
-      const timed = valid.filter((call) => call.observedAt != null);
-      if (timed.length) {
-        const recent = timed.filter((call) => call.observedAt >= now - windowMs);
-        // 空闲时保持最后一个有效读数，不能让速度自己衰减成假值。
-        selected = recent.length ? recent : [timed[timed.length - 1]];
-      }
-    }
+  function codexPlusUsageAverageSpeed(calls) {
     let output = 0;
     let decodeMs = 0;
-    for (const call of selected) {
+    for (const call of calls) {
+      if (call.output < codexPlusUsageSpeedMinimumOutputTokens
+          || call.decodeMs < codexPlusUsageSpeedMinimumDecodeMs
+          || codexPlusUsageDecodeSpeed(call.output, call.decodeMs) > codexPlusUsageSpeedPeak) continue;
       output += call.output;
       decodeMs += call.decodeMs;
     }
@@ -1143,53 +1121,11 @@ SOFTWARE.
     return idleNoEvent ? Math.max(turn.startedAt, Math.min(at, lastEventAt)) : at;
   }
 
-  // 主指标优先使用逐调用解码窗口；整轮墙钟只在历史数据缺少调用时间轴时兜底。
-  function codexPlusUsageModelWindowSpeed(turn, now) {
-    if (!turn) return null;
-    const end = codexPlusUsageTurnEffectiveEnd(turn, now);
-    const settledCalls = Array.isArray(turn.settledCalls) ? turn.settledCalls : [];
-    if (settledCalls.length) {
-      const settled = codexPlusUsageSettledSpeed(
-        settledCalls,
-        end,
-        codexPlusUsageSpeedWindowMs,
-      );
-      return settled == null ? null : Math.min(settled, codexPlusUsageSpeedPeak);
-    }
-    const wallMs = Math.max(0, end - turn.startedAt);
-    const ttftMs = turn.firstTokenAt == null
-      ? 0
-      : codexPlusUsageClamp(turn.firstTokenAt - turn.startedAt, 0, wallMs);
-    // 进行中的工具也要扣掉，否则工具跑多久速度就掉多久。
-    const intervals = turn.toolIntervals.slice();
-    for (const tool of turn.activeTools?.values?.() ?? []) {
-      if (Number.isFinite(tool?.startedAt)) intervals.push([tool.startedAt, end]);
-    }
-    const toolMs = codexPlusUsageMergedDuration(intervals);
-    const windowMs = Math.max(0, wallMs - ttftMs - Math.min(toolMs, wallMs - ttftMs));
-    const outputTokens = codexPlusUsageNumber(turn.outputTokens);
-    if (outputTokens < codexPlusUsageSpeedMinimumOutputTokens) return null;
-    const windowSpeed = windowMs >= codexPlusUsageSpeedMinimumDecodeMs
-      ? codexPlusUsageDecodeSpeed(outputTokens, windowMs)
-      : null;
-    // shortcut: 历史回填或工具覆盖整个窗口时用墙钟近似，宿主恢复 decode 事件后应优先走逐调用窗口。
-    const speed = windowSpeed
-      ?? (wallMs >= codexPlusUsageSpeedMinimumDecodeMs
-        ? codexPlusUsageDecodeSpeed(outputTokens, wallMs)
-        : null);
-    // 统计窗口刚跨过一个工具时可能只剩几毫秒；真实峰值约 400 tok/s，超出即视为分母失真。
-    return speed == null ? null : Math.min(speed, codexPlusUsageSpeedPeak);
-  }
-
   function codexPlusUsageNeedsHistoryRefresh(turn) {
     if (!turn) return false;
     if (!(turn.usageSamples > 0) || !(turn.outputTokens > 0)) return true;
     if (turn.historySeeded) return false;
     return !turn.observedFromStart;
-  }
-
-  function codexPlusUsageAverageSpeed(calls) {
-    return codexPlusUsageSettledSpeed(calls);
   }
 
   function codexPlusUsageFormatSpeed(value) {
@@ -1305,7 +1241,7 @@ SOFTWARE.
       codexPlusUsageState.liveContextByThread.get(turn.threadId),
     );
     return {
-      speed: codexPlusUsageModelWindowSpeed(turn, end),
+      speed: turn.lastCallSpeed,
       averageSpeed: codexPlusUsageAverageSpeed(turn.settledCalls),
       ttftMs,
       decodeMs,
@@ -1557,8 +1493,13 @@ SOFTWARE.
     const id = codexPlusUsageNormalizeThreadId(threadId);
     const snapshot = codexPlusUsageMagpieSnapshotFromValues(payload, "task");
     if (!id || !snapshot) return null;
+    const last = payload.rows?.find((row) =>
+      codexPlusUsageNormalizeThreadId(row.native_session || row.session) === id
+      && row.status === 200 && row.stop === "completed" && row.out > 0
+      && row.ttft_ms != null && row.ms > row.ttft_ms);
     return {
       id,
+      lastCallSpeed: last ? codexPlusUsageDecodeSpeed(last.out, last.ms - last.ttft_ms) : null,
       agent: "codex",
       input: snapshot.input,
       output: snapshot.output,
@@ -1642,7 +1583,21 @@ SOFTWARE.
     const state = codexPlusUsageState;
     if (state.appServicesPromise) return state.appServicesPromise;
     const promise = (async () => {
-      const urls = await codexPlusUsageDiscoverRpcAssetUrls(codexPlusUsageCollectAssetUrls());
+      const assets = codexPlusUsageCollectAssetUrls();
+      const chunks = assets.filter((url) =>
+        url.startsWith(window.location.origin + "/assets/") && /^\/assets\/\d+\.[a-f0-9]+\.js$/i.test(new URL(url).pathname));
+      for (const url of chunks.reverse()) {
+        try {
+          const entry = await import(/* @vite-ignore */ url);
+          const modules = Object.values(entry.__webpack_require__?.c ?? {});
+          const app = modules.find(({ exports }) =>
+            typeof exports?.setAppServices === "function" && typeof exports.appServices?.appServer?.request === "function");
+          if (app) return app.exports.appServices;
+        } catch {
+          // 继续查找当前页面已加载的原生 RPC 入口。
+        }
+      }
+      const urls = await codexPlusUsageDiscoverRpcAssetUrls(assets);
       for (const url of urls) {
         try {
           const moduleExports = await import(/* @vite-ignore */ url);
@@ -1825,7 +1780,8 @@ SOFTWARE.
         for (const [id, session] of sessions) {
           const previous = state.magpieUsage.sessions.get(id);
           if (
-            previous?.total !== session.total
+            previous?.lastCallSpeed !== session.lastCallSpeed
+            || previous?.total !== session.total
             || previous?.input !== session.input
             || previous?.output !== session.output
             || previous?.cached !== session.cached
@@ -2313,6 +2269,7 @@ SOFTWARE.
       ? { input: previous.totalInputSeen, cached: previous.totalCachedInputSeen, total: previous.totalTokenSeen }
       : null;
     const turn = codexPlusUsageCreateTurn(threadId, turnId, startedAt, totalOutputSeen, totalUsageSeen);
+    turn.lastCallSpeed = previous?.lastCallSpeed ?? null;
     codexPlusUsageRememberTurn(turn);
     return turn;
   }
@@ -2919,14 +2876,19 @@ SOFTWARE.
     codexPlusUsagePinChartToLatest(parts);
   }
 
+  function codexPlusUsageLastCallSpeed(snapshot) {
+    const state = codexPlusUsageState;
+    const session = state.magpieUsage.sessions.get(state.threadId);
+    return session?.lastCallSpeed ?? snapshot?.speed ?? null;
+  }
+
   function codexPlusUsageUpdatePopover(snapshot) {
     const parts = codexPlusUsageState.popoverParts;
     if (!parts) return;
     const text = codexPlusUsageText();
     const unavailable = text.unavailable;
-    const value = snapshot?.speed == null
-      ? text.speed(unavailable)
-      : text.speed(Math.max(0, Math.round(snapshot.speed)));
+    const speed = codexPlusUsageLastCallSpeed(snapshot);
+    const value = text.speed(speed == null ? unavailable : codexPlusUsageFormatSpeed(speed));
     parts.value.textContent = value;
     parts.averageValue.textContent = snapshot?.averageSpeed == null
       ? unavailable
@@ -3135,13 +3097,11 @@ SOFTWARE.
         codexPlusUsageState.globalUsageSourceCoverage.daily,
       ].join("|");
     }
-    const speed = snapshot.speed == null ? "--" : codexPlusUsageFormatSpeed(snapshot.speed);
     const consumption = codexPlusUsageSelectedConsumption(snapshot);
     const usage = consumption.usage;
     const hitRate = codexPlusUsageFormatPercent(usage?.hitRate);
     const toolDetails = (snapshot.toolDetails || []).map((detail) => `${detail.label}:${detail.durationMs}`).join(",");
     return [
-      speed,
       snapshot.averageSpeed,
       snapshot.turnMs,
       context.percent,
@@ -3175,26 +3135,8 @@ SOFTWARE.
 
   async function codexPlusUsageRequestDesktopQuota(method, params) {
     const state = codexPlusUsageState;
-    if (!state.quotaAppServer) {
-      const urls = codexPlusUsageCollectAssetUrls().filter((url) =>
-        url.startsWith(window.location.origin + "/assets/") && /^\/assets\/\d+\.[a-f0-9]+\.js$/i.test(new URL(url).pathname));
-      for (const url of urls.reverse()) {
-        try {
-          const entry = await import(/* @vite-ignore */ url);
-          const modules = Object.values(entry.__webpack_require__?.c ?? {});
-          const app = modules.find(({ exports }) =>
-            typeof exports?.setAppServices === "function" && typeof exports.appServices?.appServer?.request === "function");
-          if (app) {
-            state.quotaAppServer = app.exports.appServices.appServer;
-            break;
-          }
-        } catch {
-          // 继续查找当前页面已加载的原生 RPC 入口。
-        }
-      }
-    }
+    const appServer = (await codexPlusUsageResolveAppServices())?.appServer;
     if (state.disposed) return null;
-    const appServer = state.quotaAppServer;
     if (!appServer) throw new Error("Codex app-server client unavailable");
 
     const id = "token-pulse-quota-" + crypto.randomUUID();
@@ -3242,7 +3184,7 @@ SOFTWARE.
         .filter((limit) => limit && (!limit.limitId || limit.limitId === "codex"))
         .flatMap((limit) => [limit.primary, limit.secondary]);
     } catch {
-      state.quotaAppServer = null;
+      state.appServicesPromise = null;
       refreshMs = 15_000;
     }
 
@@ -3279,7 +3221,8 @@ SOFTWARE.
     if (!node?.isConnected) return;
     const parts = codexPlusUsageState.parts || codexPlusUsageBuild(node);
     const text = codexPlusUsageText();
-    const speed = snapshot?.speed == null ? "--" : codexPlusUsageFormatSpeed(snapshot.speed);
+    const rate = codexPlusUsageLastCallSpeed(snapshot);
+    const speed = rate == null ? "--" : codexPlusUsageFormatSpeed(rate);
     const consumption = codexPlusUsageSelectedConsumption(snapshot);
     const hitRate = codexPlusUsageFormatPercent(consumption.usage?.hitRate);
     const consumptionText = codexPlusUsageFormatCompactTokens(consumption.value);
@@ -3288,14 +3231,14 @@ SOFTWARE.
       codexPlusUsageState.liveContextByThread.get(codexPlusUsageState.threadId),
     );
     const quota = codexPlusUsageQuotaSnapshot();
-    const fingerprint = codexPlusUsageRenderFingerprint(snapshot, context) + "|" + JSON.stringify(quota);
+    const fingerprint = codexPlusUsageRenderFingerprint(snapshot, context) + "|" + speed + "|" + JSON.stringify(quota);
     if (fingerprint !== codexPlusUsageState.lastFingerprint) {
       codexPlusUsageState.lastFingerprint = fingerprint;
       parts.speed.value.textContent = text.speed(speed);
       parts.speed.hitRateValue.textContent = hitRate;
       parts.speed.consumptionValue.textContent = consumptionText;
       parts.speed.consumption.title = consumption.label;
-      const needleRatio = codexPlusUsageClamp((snapshot?.speed || 0) / codexPlusUsageSpeedPeak, 0, 1);
+      const needleRatio = codexPlusUsageClamp((rate || 0) / codexPlusUsageSpeedPeak, 0, 1);
       parts.speed.needle.style.transform = `rotate(${-75 + needleRatio * 150}deg)`;
       node.dataset.state = snapshot?.completed ? "completed" : "running";
       const remainingLabels = parts.quota.map(({ item, label, value }, index) => {
