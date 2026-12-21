@@ -27,9 +27,8 @@ SOFTWARE.
   /**
    * 输入框下方吞吐状态栏。
    *
-   * 主指标为上一次模型请求的输出 token 数除以该次解码时长。
-   * 平均速度按已结算有效调用的 token 总量除以解码总时长，按 token 与时长加权。
-   * 优先读取 Magpie 的单次请求耗时与首 token 等待时间，缺失时使用 Codex 本地通知：
+   * 主指标显示当前会话中 Magpie 最近一次可实测的请求速度。
+   * 本轮平均速度和耗时明细使用 Codex 本地通知：
    * - 首个非空助手或推理增量为首 token 时间；
    * - 首个输出 delta 开始解码，工具开始或消息完成时结束解码区间；
    * - token 用量通知与刚结束的解码区间配对结算，通知延迟不计入时长；
@@ -44,7 +43,7 @@ SOFTWARE.
   const codexPlusUsageStatusLineId = "codex-plus-throughput-statusline";
   const codexPlusUsagePopoverId = "codex-plus-throughput-popover";
   const codexPlusUsageStyleId = "codex-plus-throughput-statusline-style";
-  const codexPlusUsageVersion = 49;
+  const codexPlusUsageVersion = 50;
   const codexPlusUsageThemeKey = "tokenlens-theme";
   const codexPlusUsageGlobalApiKey = "__codexDailyTokenUsage";
   const codexPlusUsageDailyLedgerKey = "tokenlens-daily-usage";
@@ -122,6 +121,7 @@ SOFTWARE.
     globalUsageCoverage: { available: 0, total: 0 },
     globalUsageSourceCoverage: { magpie: 0, ledger: 0, daily: 0 },
     magpieUsage: { fetchedAt: 0, snapshots: new Map(), sessions: new Map() },
+    magpieSpeeds: new Map(),
     dailyLedger: codexPlusUsageReadDailyLedger(),
     magpieUsageLastAttemptAt: 0,
     magpieUsageFailureCount: 0,
@@ -158,7 +158,7 @@ SOFTWARE.
         quotaRemaining: (label, value) => `${label} 剩余 ${value}`,
         quotaReset: (time) => `${time} 重置`,
         labels: {
-          title: "上次请求速度",
+          title: "最近实测请求速度",
           tool: "工具执行",
           toolKinds: {
             memory: "记忆库",
@@ -227,7 +227,7 @@ SOFTWARE.
       quotaRemaining: (label, value) => `${label} remaining ${value}`,
       quotaReset: (time) => `Resets ${time}`,
       labels: {
-        title: "Last request speed",
+        title: "Last measured request speed",
         tool: "Tools",
         toolKinds: {
           memory: "Memory",
@@ -804,7 +804,6 @@ SOFTWARE.
       decodeMs: 0,
       pendingDecodeMs: 0,
       pendingOutput: null,
-      lastCallSpeed: null,
       settledCalls: [],
       activeSkills: [],
       historySeeded: false,
@@ -836,8 +835,7 @@ SOFTWARE.
     const decodeMs = turn.pendingDecodeMs;
     turn.pendingOutput = null;
     turn.pendingDecodeMs = 0;
-    turn.lastCallSpeed = codexPlusUsageDecodeSpeed(output, decodeMs);
-    if (turn.lastCallSpeed == null) return;
+    if (!(output > 0 && decodeMs > 0)) return;
     turn.settledCalls.push({ output, decodeMs });
     if (turn.settledCalls.length > codexPlusUsageMaxLiveSamples) {
       turn.settledCalls.splice(0, turn.settledCalls.length - codexPlusUsageMaxLiveSamples);
@@ -1241,7 +1239,6 @@ SOFTWARE.
       codexPlusUsageState.liveContextByThread.get(turn.threadId),
     );
     return {
-      speed: turn.lastCallSpeed,
       averageSpeed: codexPlusUsageAverageSpeed(turn.settledCalls),
       ttftMs,
       decodeMs,
@@ -1489,17 +1486,42 @@ SOFTWARE.
     return codexPlusUsageMagpieSnapshotFromValues(payload, dateKey);
   }
 
+  // Magpie 的请求页按时间倒序返回。只取 ledDecode 能实测的速度，跳过仅能推算下限的请求。
+  function codexPlusUsageMagpieLastSpeed(rows, threadId) {
+    for (const row of Array.isArray(rows) ? rows : []) {
+      if (codexPlusUsageNormalizeThreadId(row?.native_session || row?.session) !== threadId) continue;
+      if (row.status >= 400 || row.err || row.canceled || !(row.ttft_ms > 0)) continue;
+      const reasoning = row.reasoning > 0 ? row.reasoning : 0;
+      const firstReasoning = row.first_reasoning_ms > 0 ? row.first_reasoning_ms : 0;
+      const firstText = row.first_text_ms > 0 ? row.first_text_ms : 0;
+      if (reasoning > row.out) continue;
+      if ((reasoning || row.reasoning_hidden) && !firstReasoning && !firstText) continue;
+
+      // 推理起点未知时，只能用首段正文之后的时长计算非推理输出。
+      const answerOnly = reasoning > 0 && !firstReasoning;
+      const start = answerOnly ? firstText : Math.min(row.ttft_ms, firstReasoning || row.ttft_ms);
+      const output = answerOnly ? row.out - reasoning : row.out;
+      const decodeMs = row.ms - start;
+      if (!(output > 0 && decodeMs >= 100 && output * 1000 <= 10_000 * decodeMs)) continue;
+      if (row.source === "log" && row.agent === "codex" && (decodeMs < 1000 || output < 100)) continue;
+
+      // 流量集中在末尾、久等后瞬间返回、正文速度超过推理的 20 倍，均视为批量推送。
+      const answerMs = row.ms - (reasoning && firstText ? firstText : row.ttft_ms);
+      if (row.flow_ms > 0 && row.flow_ms * 4 < answerMs) continue;
+      if (decodeMs < 1000 && start > 4 * decodeMs) continue;
+      if (reasoning && firstText && (row.out - reasoning) * (firstText - row.ttft_ms) > 20 * reasoning * answerMs) continue;
+      return codexPlusUsageDecodeSpeed(output, decodeMs);
+    }
+    return null;
+  }
+
   function codexPlusUsageMagpieTaskSession(payload, threadId) {
     const id = codexPlusUsageNormalizeThreadId(threadId);
     const snapshot = codexPlusUsageMagpieSnapshotFromValues(payload, "task");
     if (!id || !snapshot) return null;
-    const last = payload.rows?.find((row) =>
-      codexPlusUsageNormalizeThreadId(row.native_session || row.session) === id
-      && row.status === 200 && row.stop === "completed" && row.out > 0
-      && row.ttft_ms != null && row.ms > row.ttft_ms);
     return {
       id,
-      lastCallSpeed: last ? codexPlusUsageDecodeSpeed(last.out, last.ms - last.ttft_ms) : null,
+      lastCallSpeed: codexPlusUsageMagpieLastSpeed(payload.rows, id),
       agent: "codex",
       input: snapshot.input,
       output: snapshot.output,
@@ -1510,6 +1532,45 @@ SOFTWARE.
       cost: snapshot.cost,
       source: "magpie",
     };
+  }
+
+  async function codexPlusUsageLoadMagpieTask(threadId) {
+    const state = codexPlusUsageState;
+    const url = new URL(codexPlusUsageMagpieTaskUsageUrlPrefix + encodeURIComponent(threadId));
+    const page = await codexPlusUsageBridgeGetJson(url.href);
+    const task = codexPlusUsageMagpieTaskSession(page, threadId);
+    if (!task || state.disposed) return task;
+
+    if (task.lastCallSpeed == null) {
+      const cached = state.magpieSpeeds.get(task.id);
+      // 可测速的请求数和解码总时长未变时，无需在每次轮询中重复翻页。
+      if (cached && cached.decodeN === page.decode_n && cached.decodeMs === page.decode_ms) {
+        task.lastCallSpeed = cached.speed;
+        return task;
+      }
+      // 只为测速回查更早的请求，任务用量仍取首页的近 7 天统计。
+      url.searchParams.set("period", "all");
+      url.searchParams.set("limit", "100");
+      let offset = page.rows?.length || 0;
+      try {
+        while (!state.disposed && state.threadId === task.id) {
+          url.searchParams.set("offset", String(offset));
+          const older = await codexPlusUsageBridgeGetJson(url.href);
+          task.lastCallSpeed = codexPlusUsageMagpieLastSpeed(older.rows, task.id);
+          if (task.lastCallSpeed != null || !older.rows?.length || !older.decode_n) break;
+          offset += older.rows.length;
+          if (!(offset < older.total)) break;
+        }
+      } catch {
+        task.lastCallSpeed = cached?.speed ?? null;
+        return task;
+      }
+    }
+    if (!state.disposed && state.threadId === task.id) {
+      state.magpieSpeeds.set(task.id, { speed: task.lastCallSpeed, decodeN: page.decode_n, decodeMs: page.decode_ms });
+      codexPlusUsageTrimMap(state.magpieSpeeds, codexPlusUsageMaxTurns, task.id);
+    }
+    return task;
   }
 
   function codexPlusUsageAbsoluteUrl(value) {
@@ -1731,13 +1792,10 @@ SOFTWARE.
     state.magpieUsagePromise = (async () => {
       try {
         const taskId = codexPlusUsageNormalizeThreadId(state.threadId);
-        const taskUrl = taskId
-          ? codexPlusUsageMagpieTaskUsageUrlPrefix + encodeURIComponent(taskId)
-          : "";
         const [weekResult, todayResult, taskResult] = await Promise.allSettled([
           codexPlusUsageBridgeGetJson(codexPlusUsageMagpieUsageUrl),
           codexPlusUsageBridgeGetJson(codexPlusUsageMagpieTodayUsageUrl),
-          taskUrl ? codexPlusUsageBridgeGetJson(taskUrl) : Promise.resolve(null),
+          taskId ? codexPlusUsageLoadMagpieTask(taskId) : null,
         ]);
         const snapshots = new Map();
         const errors = [];
@@ -1756,7 +1814,7 @@ SOFTWARE.
         }
         const sessions = new Map();
         if (taskResult.status === "fulfilled") {
-          const task = codexPlusUsageMagpieTaskSession(taskResult.value, taskId);
+          const task = taskResult.value;
           if (task) sessions.set(task.id, task);
         } else {
           errors.push(`当前任务: ${String(taskResult.reason?.message || taskResult.reason)}`);
@@ -2038,6 +2096,7 @@ SOFTWARE.
 
   async function codexPlusUsageRefreshGlobalUsage(force = false) {
     if (codexPlusUsageState.globalUsagePromise) return codexPlusUsageState.globalUsagePromise;
+    const threadId = codexPlusUsageState.threadId;
     codexPlusUsageState.globalUsageLoading = true;
     codexPlusUsageState.globalUsageError = "";
     codexPlusUsageState.globalUsagePromise = (async () => {
@@ -2056,9 +2115,11 @@ SOFTWARE.
     }).finally(() => {
       codexPlusUsageState.globalUsageLoading = false;
       codexPlusUsageState.globalUsagePromise = null;
-      if (!codexPlusUsageState.disposed) {
-        codexPlusUsageRender(codexPlusUsageTurnSnapshot(codexPlusUsageState.turns.get(codexPlusUsageState.threadId), Date.now()));
-      }
+      if (codexPlusUsageState.disposed) return;
+      const currentId = codexPlusUsageState.threadId;
+      codexPlusUsageRender(codexPlusUsageTurnSnapshot(codexPlusUsageState.turns.get(currentId), Date.now()));
+      // 切换会话时的强制刷新可能复用了上一个会话的请求。
+      if (currentId && currentId !== threadId && !document.hidden) return codexPlusUsageRefreshGlobalUsage(true);
     });
     return codexPlusUsageState.globalUsagePromise;
   }
@@ -2269,7 +2330,6 @@ SOFTWARE.
       ? { input: previous.totalInputSeen, cached: previous.totalCachedInputSeen, total: previous.totalTokenSeen }
       : null;
     const turn = codexPlusUsageCreateTurn(threadId, turnId, startedAt, totalOutputSeen, totalUsageSeen);
-    turn.lastCallSpeed = previous?.lastCallSpeed ?? null;
     codexPlusUsageRememberTurn(turn);
     return turn;
   }
@@ -2876,10 +2936,9 @@ SOFTWARE.
     codexPlusUsagePinChartToLatest(parts);
   }
 
-  function codexPlusUsageLastCallSpeed(snapshot) {
+  function codexPlusUsageLastCallSpeed() {
     const state = codexPlusUsageState;
-    const session = state.magpieUsage.sessions.get(state.threadId);
-    return session?.lastCallSpeed ?? snapshot?.speed ?? null;
+    return state.magpieSpeeds.get(state.threadId)?.speed ?? null;
   }
 
   function codexPlusUsageUpdatePopover(snapshot) {
@@ -2887,7 +2946,7 @@ SOFTWARE.
     if (!parts) return;
     const text = codexPlusUsageText();
     const unavailable = text.unavailable;
-    const speed = codexPlusUsageLastCallSpeed(snapshot);
+    const speed = codexPlusUsageLastCallSpeed();
     const value = text.speed(speed == null ? unavailable : codexPlusUsageFormatSpeed(speed));
     parts.value.textContent = value;
     parts.averageValue.textContent = snapshot?.averageSpeed == null
@@ -3221,7 +3280,7 @@ SOFTWARE.
     if (!node?.isConnected) return;
     const parts = codexPlusUsageState.parts || codexPlusUsageBuild(node);
     const text = codexPlusUsageText();
-    const rate = codexPlusUsageLastCallSpeed(snapshot);
+    const rate = codexPlusUsageLastCallSpeed();
     const speed = rate == null ? "--" : codexPlusUsageFormatSpeed(rate);
     const consumption = codexPlusUsageSelectedConsumption(snapshot);
     const hitRate = codexPlusUsageFormatPercent(consumption.usage?.hitRate);
@@ -3447,6 +3506,7 @@ SOFTWARE.
       codexPlusUsageState.globalUsageCoverage = { available: 0, total: 0 };
       codexPlusUsageState.globalUsageSourceCoverage = { magpie: 0, ledger: 0, daily: 0 };
       codexPlusUsageState.magpieUsage = { fetchedAt: 0, snapshots: new Map(), sessions: new Map() };
+      codexPlusUsageState.magpieSpeeds.clear();
       codexPlusUsageState.magpieUsageLastAttemptAt = 0;
       codexPlusUsageState.magpieUsageFailureCount = 0;
       codexPlusUsageState.magpieUsagePromise = null;
