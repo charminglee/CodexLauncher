@@ -67,23 +67,23 @@ fn run() -> Result<()> {
         .timeout_global(Some(Duration::from_secs(2)))
         .build()
         .into();
-    let port = if env::args_os().nth(1).is_some_and(|arg| arg == "--attach") {
-        desktop::ports(None)?
-            .into_iter()
-            .find(|p| pages(&agent, *p).is_ok())
-            .context("没有可连接的 Codex 调试端口。")?
+    let attach = env::args_os().nth(1).is_some_and(|arg| arg == "--attach");
+    let mut restart_allowed = !attach;
+    let mut port = if attach {
+        debug_port(&agent)?.context("没有可连接的 Codex 调试端口。")?
     } else {
-        connect_or_restart(&agent)?
+        connect_or_restart(&agent, true, &mut restart_allowed)?.context("Codex 已退出。")?
     };
     let mut workers: HashMap<String, thread::JoinHandle<()>> = HashMap::new();
     let mut connected = false;
     log("等待 Codex 主页面连接。");
-    let start = Instant::now();
+    let mut start = Instant::now();
     loop {
         workers.retain(|_, worker| !worker.is_finished());
         if !desktop::ports(Some(port))?.is_empty() {
-            connected = true;
             if let Ok(ids) = pages(&agent, port) {
+                connected = true;
+                restart_allowed = !attach;
                 for id in ids {
                     if workers.contains_key(&id) {
                         continue;
@@ -106,22 +106,35 @@ fn run() -> Result<()> {
                 log("Codex 已退出。");
                 return Ok(());
             }
-            if !connected && start.elapsed() > Duration::from_secs(30) {
-                bail!("未检测到 Codex 调试端口。");
+            if connected || start.elapsed() > Duration::from_secs(30) {
+                let Some(new_port) = connect_or_restart(&agent, false, &mut restart_allowed)? else {
+                    log("Codex 已退出。");
+                    return Ok(());
+                };
+                port = new_port;
+                connected = false;
+                start = Instant::now();
+                continue;
             }
         }
         thread::sleep(Duration::from_millis(if connected { 2000 } else { 250 }));
     }
 }
 
-fn connect_or_restart(agent: &ureq::Agent) -> Result<u16> {
+fn debug_port(agent: &ureq::Agent) -> Result<Option<u16>> {
+    Ok(desktop::ports(None)?.into_iter().find(|p| pages(agent, *p).is_ok()))
+}
+
+fn connect_or_restart(agent: &ureq::Agent, startup: bool, restart_allowed: &mut bool) -> Result<Option<u16>> {
     let original = desktop::instances()?;
     if !original.is_empty() {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            if let Some(port) = desktop::ports(None)?.into_iter().find(|p| pages(agent, *p).is_ok()) {
-                desktop::launch(None)?;
-                return Ok(port);
+            if let Some(port) = debug_port(agent)? {
+                if startup {
+                    desktop::launch(None)?;
+                }
+                return Ok(Some(port));
             }
             if Instant::now() >= deadline {
                 break;
@@ -132,7 +145,14 @@ fn connect_or_restart(agent: &ureq::Agent) -> Result<u16> {
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let current = desktop::instances()?;
+    if current.is_empty() && !startup {
+        return Ok(None);
+    }
     if !current.is_empty() {
+        if !*restart_allowed {
+            bail!("未检测到 Codex 调试端口。");
+        }
+        *restart_allowed = false;
         let [process] = original.as_slice() else {
             bail!("Codex 实例数量发生变化或存在多个实例，已取消自动重启。");
         };
@@ -152,7 +172,7 @@ fn connect_or_restart(agent: &ureq::Agent) -> Result<u16> {
     let port = listener.local_addr()?.port();
     drop(listener);
     desktop::launch(Some(port))?;
-    Ok(port)
+    Ok(Some(port))
 }
 
 fn pages(agent: &ureq::Agent, port: u16) -> Result<Vec<String>> {
