@@ -3,10 +3,8 @@ const entry = [...document.scripts].findLast(script =>
 );
 const modules = (await import(entry.src)).__webpack_require__.c;
 const selector = '[data-app-action-sidebar-scroll]';
-const storageKey = 'CodexLauncher.runningThreads.collapsed';
 const mounts = new Map();
-let collapsedState;
-let runningKeys;
+let groups;
 
 const style = document.createElement('style');
 style.textContent = `
@@ -26,15 +24,30 @@ style.textContent = `
 `;
 document.head.append(style);
 
-const rowOptions = {
-  locationId: 'launcher-running',
-  canPin: true,
-  floatStatusIconsEnd: true,
-  hideTimestamp: true,
-  showPinActionOnHover: true,
-};
+function createGroup(id, zh, en, matches) {
+  const signals = modules.KQsa.exports;
+  const app = modules.K9HU.exports.u;
+  const keys = modules.v4ZZ.exports.b;
+  const storageKey = `CodexLauncher.${id}Threads.collapsed`;
+  return {
+    id, zh, en, storageKey,
+    collapsedState: signals.L(app, localStorage.getItem(storageKey) === 'true'),
+    filteredKeys: signals.u(app, ({ get }) =>
+      get(keys).allSidebarThreadKeys.filter(key => matches(get, key)),
+      { isEqual: modules.qDMZ.exports.v },
+    ),
+    rowOptions: {
+      locationId: `launcher-${id}`,
+      canPin: true,
+      floatStatusIconsEnd: true,
+      hideTimestamp: true,
+      showPinActionOnHover: true,
+    },
+  };
+}
 
-function RunningSection({ label }) {
+function ThreadSection({ group, label }) {
+  const { filteredKeys, collapsedState, storageKey, rowOptions } = group;
   const { createElement, useMemo } = modules.PsLZ.exports;
   const Section = modules.w3cH.exports.R;
   const Toggle = modules.beOM.exports.v;
@@ -42,11 +55,11 @@ function RunningSection({ label }) {
   const ThreadList = modules.rB42.exports.y;
   const signals = modules.KQsa.exports;
   const scope = signals.g(modules.K9HU.exports.u);
-  const threadKeys = signals.y(runningKeys);
+  const threadKeys = signals.y(filteredKeys);
   const collapsed = signals.y(collapsedState);
   const list = useMemo(() => createElement(ThreadList, {
     threadKeys, ariaLabel: label, rowOptions, className: 'launcher-running-list',
-  }), [threadKeys, label]);
+  }), [threadKeys, label, rowOptions]);
   if (!threadKeys.length) return null;
   const toggle = createElement(Toggle, {
     collapsed,
@@ -72,8 +85,10 @@ function RunningSection({ label }) {
 
 function render(scroll, root) {
   const { createElement } = modules.PsLZ.exports;
-  const label = (document.documentElement.lang || navigator.language).startsWith('zh') ? '运行中' : 'Running';
-  let tree = createElement(RunningSection, { label });
+  const chinese = (document.documentElement.lang || navigator.language).startsWith('zh');
+  let tree = groups.map(group => createElement(ThreadSection, {
+    key: group.id, group, label: chinese ? group.zh : group.en,
+  }));
 
   // 原生列表依赖侧栏的会话、路由和菜单上下文。新根复用当前已提交的 Provider 值。
   const key = Object.keys(scroll).find(name => name.startsWith('__reactFiber$'));
@@ -102,16 +117,12 @@ function refresh() {
     const container = scroll.firstElementChild;
     if (!container) continue;
     if (!mounts.has(scroll)) {
-      // 与原生分组共用运行计数的判定，折叠项目中的会话也包含在内。
-      const signals = modules.KQsa.exports;
+      // 沿用原生分组的计数规则，未读标记独立于运行状态。
       const sidebar = modules.OLp1.exports;
-      const keys = modules.v4ZZ.exports.b;
-      const app = modules.K9HU.exports.u;
-      collapsedState ??= signals.L(app, localStorage.getItem(storageKey) === 'true');
-      runningKeys ??= signals.u(app, ({ get }) =>
-        get(keys).allSidebarThreadKeys.filter(key => sidebar.i(get, key) === 'active'),
-        { isEqual: modules.qDMZ.exports.v },
-      );
+      groups ??= [
+        createGroup('running', '运行中', 'Running', (get, key) => sidebar.i(get, key) === 'active'),
+        createGroup('unread', '未读', 'Unread', sidebar.g),
+      ];
       const host = document.createElement('div');
       host.className = 'launcher-running-threads';
       const nav = container.querySelector(':scope > [data-sidebar-primary-navigation]');
