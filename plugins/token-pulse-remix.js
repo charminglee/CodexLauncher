@@ -43,7 +43,7 @@ SOFTWARE.
   const codexPlusUsageStatusLineId = "codex-plus-throughput-statusline";
   const codexPlusUsagePopoverId = "codex-plus-throughput-popover";
   const codexPlusUsageStyleId = "codex-plus-throughput-statusline-style";
-  const codexPlusUsageVersion = 53;
+  const codexPlusUsageVersion = 54;
   const codexPlusUsageActiveTickMs = 1000;
   const codexPlusUsageIdleTickMs = 4000;
   const codexPlusUsageStaleTickMs = 15_000;
@@ -144,10 +144,10 @@ SOFTWARE.
         quotaRemaining: (label, value) => `${label} 剩余 ${value}`,
         quotaReset: (time) => `${time} 重置`,
         forecast: {
-          title: "额度预测", units: "Token 含缓存 · API 等价美元", windows: ["5 小时", "7 天"],
+          title: "额度预测", windows: ["5 小时", "7 天"],
           left: "剩余", total: "总计", previous: "上期估算", low: "样本较少",
           missing: "Codex 暂未提供额度数据", waiting: "等待更多用量记录", unmatched: "本地没有匹配的额度记录",
-          offline: "暂时无法读取 Codex 本地用量", unpriced: "美元仅含有定价的请求",
+          offline: "暂时无法读取 Codex 本地用量",
         },
         labels: {
           title: "最近实测请求速度",
@@ -217,10 +217,10 @@ SOFTWARE.
       quotaRemaining: (label, value) => `${label} remaining ${value}`,
       quotaReset: (time) => `Resets ${time}`,
       forecast: {
-        title: "Quota forecast", units: "Tokens incl. cache · API USD", windows: ["5 hours", "7 days"],
+        title: "Quota forecast", windows: ["5 hours", "7 days"],
         left: "Left", total: "Total", previous: "Prior", low: "Early",
         missing: "No quota reported by Codex", waiting: "Waiting for more usage", unmatched: "No matching local quota records",
-        offline: "Local Codex usage unavailable", unpriced: "USD excludes unpriced calls",
+        offline: "Local Codex usage unavailable",
       },
       labels: {
         title: "Last measured request speed",
@@ -1932,7 +1932,7 @@ SOFTWARE.
     popover.hidden = true;
     popover.innerHTML = `
       <div class="codex-plus-forecast">
-        <header><span></span><small></small></header>
+        <header></header>
         <div data-role="windows"></div>
       </div>
       <div class="codex-plus-throughput-popover-head">
@@ -2426,11 +2426,10 @@ SOFTWARE.
         ${row?.tokens || remaining === 0
           ? line(labels.left, remaining / 100) + line(labels.total, 1, labels[row?.basis] || "")
           : ""}
-        ${!row?.tokens ? `<small>${message}</small>` : row.unpriced ? `<small>${labels.unpriced}</small>` : ""}
+        ${!row?.tokens ? `<small>${message}</small>` : ""}
       </section>`;
     }).join("");
-    parts.forecast.querySelector("header span").textContent = labels.title;
-    parts.forecast.querySelector("header small").textContent = labels.units;
+    parts.forecast.querySelector("header").textContent = labels.title;
     parts.forecast.querySelector('[data-role="windows"]').innerHTML = sections || labels.missing;
   }
 
@@ -2854,15 +2853,13 @@ SOFTWARE.
       }
       if (!rows.length) return { error: "unmatched" };
       if (used <= 0) return null;
-      let tokens = 0, dollars = 0, unpriced = false;
+      let tokens = 0, dollars = 0;
       for (const row of rows) {
         tokens += row.total;
-        const cost = codexPlusUsageRequestCost(row, prices);
-        if (cost == null) unpriced = true;
-        else dollars += cost;
+        dollars += codexPlusUsageRequestCost(row, prices) ?? 0;
       }
       const scale = 100 / used;
-      return { tokens: tokens * scale, dollars: dollars > 0 ? dollars * scale : null, unpriced, basis };
+      return { tokens: tokens * scale, dollars: dollars > 0 ? dollars * scale : null, basis };
     });
   }
 
