@@ -15,7 +15,17 @@ style.textContent = `
     z-index: 5;
     padding-block: 4px;
     margin-block: -4px;
-    background: var(--app-shell-sidebar-popover-background, var(--color-token-main-surface-primary, Canvas));
+    container-type: scroll-state;
+  }
+  /* 仅在吸顶时遮住滚过的会话，平时透出原生侧栏背景。 */
+  @container scroll-state(stuck: top) {
+    .launcher-running-threads::before {
+      content: '';
+      position: absolute;
+      inset: 0;
+      z-index: -1;
+      background: var(--color-surface, var(--color-token-main-surface-primary, Canvas));
+    }
   }
   .launcher-running-list {
     max-height: min(30vh, calc(5 * var(--height-token-row)));
