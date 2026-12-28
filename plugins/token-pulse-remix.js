@@ -27,7 +27,7 @@ SOFTWARE.
   /**
    * 输入框下方吞吐状态栏。
    *
-   * 主指标显示当前会话中 Magpie 最近一次可实测的请求速度。
+   * 主指标显示当前会话最近一次有完整计时的输出速度。
    * 本轮平均速度和耗时明细使用 Codex 本地通知：
    * - 首个非空助手或推理增量为首 token 时间；
    * - 首个输出 delta 开始解码，工具开始或消息完成时结束解码区间；
@@ -43,17 +43,7 @@ SOFTWARE.
   const codexPlusUsageStatusLineId = "codex-plus-throughput-statusline";
   const codexPlusUsagePopoverId = "codex-plus-throughput-popover";
   const codexPlusUsageStyleId = "codex-plus-throughput-statusline-style";
-  const codexPlusUsageVersion = 52;
-  const codexPlusUsageGlobalApiKey = "__codexDailyTokenUsage";
-  const codexPlusUsageDailyLedgerKey = "tokenlens-daily-usage";
-  const codexPlusUsageDailyLedgerVersion = 1;
-  const codexPlusUsageDailyLedgerMaxDays = 60;
-  const codexPlusUsageMagpieUsageUrl = "http://127.0.0.1:3425/v1/magpie/usage/requests?period=7d&agent=codex&limit=1";
-  const codexPlusUsageMagpieTodayUsageUrl = "http://127.0.0.1:3425/v1/magpie/usage/requests?period=today&agent=codex&limit=1";
-  const codexPlusUsageMagpieTaskUsageUrlPrefix = "http://127.0.0.1:3425/v1/magpie/usage/requests?period=7d&agent=codex&limit=10&q=";
-  const codexPlusUsageMagpieRefreshMs = 2000;
-  const codexPlusUsageMagpieRetryMaxMs = 30000;
-  const codexPlusUsageMagpieTimeoutMs = 3000;
+  const codexPlusUsageVersion = 53;
   const codexPlusUsageActiveTickMs = 1000;
   const codexPlusUsageIdleTickMs = 4000;
   const codexPlusUsageStaleTickMs = 15_000;
@@ -109,6 +99,7 @@ SOFTWARE.
     customEnd: "",
     historyThreadId: "",
     historySamples: [],
+    taskUsage: null,
     historyFetchedAt: 0,
     historyLoading: false,
     historyError: "",
@@ -118,16 +109,8 @@ SOFTWARE.
     globalUsageError: "",
     globalUsagePromise: null,
     globalUsageAggregate: null,
-    globalUsageCoverage: { available: 0, total: 0 },
-    globalUsageSourceCoverage: { magpie: 0, ledger: 0, daily: 0 },
-    magpieUsage: { fetchedAt: 0, snapshots: new Map(), sessions: new Map() },
-    magpieSpeeds: new Map(),
-    dailyLedger: codexPlusUsageReadDailyLedger(),
-    magpieUsageLastAttemptAt: 0,
-    magpieUsageFailureCount: 0,
-    magpieUsageMaxAgeMs: 30_000,
-    magpieUsagePromise: null,
-    magpieUsageError: "",
+    globalUsageKey: "",
+    lastSpeeds: new Map(),
     prices: null,
     priceRefreshAt: 0,
     appServicesPromise: null,
@@ -195,9 +178,7 @@ SOFTWARE.
           today: "今天消耗",
           yesterday: "昨天消耗",
           week: "近7天消耗",
-          magpieLive: "Magpie 本地实时源 · 每 2 秒刷新 · Codex 全部任务",
-          taskMagpieLive: "当前任务已与 Magpie 请求累计对齐 · 近 7 天 · 每 2 秒刷新",
-          localFallback: "本地日报回退",
+          localUsage: "Codex 本地会话记录",
           presetTask: "任务",
           presetToday: "今天",
           presetYesterday: "昨天",
@@ -270,9 +251,7 @@ SOFTWARE.
         today: "Today",
         yesterday: "Yesterday",
         week: "Last 7 days",
-        magpieLive: "Magpie local live source · refreshes every 2 seconds · all Codex tasks",
-        taskMagpieLive: "Current task is aligned to the Magpie request total · last 7 days · refreshes every 2 seconds",
-        localFallback: "Local daily fallback",
+        localUsage: "Local Codex sessions",
         presetTask: "Task",
         presetToday: "Today",
         presetYesterday: "Yesterday",
@@ -857,6 +836,7 @@ SOFTWARE.
     turn.pendingDecodeMs = 0;
     if (!(output > 0 && decodeMs > 0)) return;
     turn.settledCalls.push({ output, decodeMs });
+    codexPlusUsageRememberSpeed(turn.threadId, output, decodeMs, Date.now());
     if (turn.settledCalls.length > codexPlusUsageMaxLiveSamples) {
       turn.settledCalls.splice(0, turn.settledCalls.length - codexPlusUsageMaxLiveSamples);
     }
@@ -1311,7 +1291,7 @@ SOFTWARE.
         ?? row?.usage?.modelContextWindow
         ?? row?.usage?.model_context_window,
       );
-      samples.push({ observedAt, turnId, ...usage, cumulative, contextTokens: usage.total, contextWindow });
+      samples.push({ observedAt, turnId, ...usage, cumulative, contextTokens: usage.total, contextWindow, decodeMs: row.decode_ms });
     }
     return samples.sort((left, right) => left.observedAt - right.observedAt);
   }
@@ -1436,163 +1416,6 @@ SOFTWARE.
     return range === "today" || range === "yesterday" || range === "week" || range === "custom";
   }
 
-  function codexPlusUsageBeijingDateKey(value) {
-    const shifted = new Date(value + 8 * 60 * 60 * 1000);
-    const pad = (number) => String(number).padStart(2, "0");
-    return `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())}`;
-  }
-
-  function codexPlusUsageMagpieDateKey(value) {
-    const timestamp = Date.parse(String(value || ""));
-    return Number.isFinite(timestamp) ? codexPlusUsageBeijingDateKey(timestamp) : "";
-  }
-
-  function codexPlusUsageMagpieSnapshotFromValues(source, dateKey = "") {
-    if (!dateKey || !source || typeof source !== "object") return null;
-    const input = codexPlusUsageNumber(source.input) ?? 0;
-    const output = codexPlusUsageNumber(source.output) ?? 0;
-    const cached = codexPlusUsageNumber(source.cache_read) ?? codexPlusUsageNumber(source.cached) ?? 0;
-    return {
-      dateKey,
-      input,
-      output,
-      cached,
-      reasoning: codexPlusUsageNumber(source.reasoning) ?? 0,
-      total: input + cached + output,
-      calls: codexPlusUsageNumber(source.calls) ?? 0,
-      cost: codexPlusUsageNumber(source.cost) ?? 0,
-      source: "magpie",
-    };
-  }
-
-  function codexPlusUsageMagpieSnapshots(payload) {
-    const snapshots = new Map();
-    for (const row of Array.isArray(payload?.series) ? payload.series : []) {
-      const dateKey = codexPlusUsageMagpieDateKey(row?.time);
-      const snapshot = codexPlusUsageMagpieSnapshotFromValues(row, dateKey);
-      if (snapshot) snapshots.set(dateKey, snapshot);
-    }
-    return snapshots;
-  }
-
-  function codexPlusUsageMagpieSessions(payload) {
-    const sessions = new Map();
-    for (const row of Array.isArray(payload?.sessions) ? payload.sessions : []) {
-      const id = codexPlusUsageNormalizeThreadId(row?.id);
-      if (!id) continue;
-      const input = codexPlusUsageNumber(row?.input) ?? 0;
-      const output = codexPlusUsageNumber(row?.output) ?? 0;
-      const cached = codexPlusUsageNumber(row?.cache_read) ?? codexPlusUsageNumber(row?.cached) ?? 0;
-      sessions.set(id, {
-        id,
-        agent: String(row?.agent || "").trim(),
-        input,
-        output,
-        cached,
-        reasoning: codexPlusUsageNumber(row?.reasoning) ?? 0,
-        total: input + cached + output,
-        calls: codexPlusUsageNumber(row?.calls) ?? 0,
-        cost: codexPlusUsageNumber(row?.cost) ?? 0,
-        source: "magpie",
-      });
-    }
-    return sessions;
-  }
-
-  function codexPlusUsageMagpieTodaySnapshot(payload, now = Date.now()) {
-    if (!payload || typeof payload !== "object") return null;
-    const dateKey = codexPlusUsageMagpieDateKey(payload.since || payload.time)
-      || codexPlusUsageBeijingDateKey(now);
-    return codexPlusUsageMagpieSnapshotFromValues(payload, dateKey);
-  }
-
-  // Magpie 的请求页按时间倒序返回。只取 ledDecode 能实测的速度，跳过仅能推算下限的请求。
-  function codexPlusUsageMagpieLastSpeed(rows, threadId) {
-    for (const row of Array.isArray(rows) ? rows : []) {
-      if (codexPlusUsageNormalizeThreadId(row?.native_session || row?.session) !== threadId) continue;
-      if (row.status >= 400 || row.err || row.canceled || !(row.ttft_ms > 0)) continue;
-      const reasoning = row.reasoning > 0 ? row.reasoning : 0;
-      const firstReasoning = row.first_reasoning_ms > 0 ? row.first_reasoning_ms : 0;
-      const firstText = row.first_text_ms > 0 ? row.first_text_ms : 0;
-      if (reasoning > row.out) continue;
-      if ((reasoning || row.reasoning_hidden) && !firstReasoning && !firstText) continue;
-
-      // 推理起点未知时，只能用首段正文之后的时长计算非推理输出。
-      const answerOnly = reasoning > 0 && !firstReasoning;
-      const start = answerOnly ? firstText : Math.min(row.ttft_ms, firstReasoning || row.ttft_ms);
-      const output = answerOnly ? row.out - reasoning : row.out;
-      const decodeMs = row.ms - start;
-      if (!(output > 0 && decodeMs >= 100 && output * 1000 <= 10_000 * decodeMs)) continue;
-      if (row.source === "log" && row.agent === "codex" && (decodeMs < 1000 || output < 100)) continue;
-
-      // 流量集中在末尾、久等后瞬间返回、正文速度超过推理的 20 倍，均视为批量推送。
-      const answerMs = row.ms - (reasoning && firstText ? firstText : row.ttft_ms);
-      if (row.flow_ms > 0 && row.flow_ms * 4 < answerMs) continue;
-      if (decodeMs < 1000 && start > 4 * decodeMs) continue;
-      if (reasoning && firstText && (row.out - reasoning) * (firstText - row.ttft_ms) > 20 * reasoning * answerMs) continue;
-      return codexPlusUsageDecodeSpeed(output, decodeMs);
-    }
-    return null;
-  }
-
-  function codexPlusUsageMagpieTaskSession(payload, threadId) {
-    const id = codexPlusUsageNormalizeThreadId(threadId);
-    const snapshot = codexPlusUsageMagpieSnapshotFromValues(payload, "task");
-    if (!id || !snapshot) return null;
-    return {
-      id,
-      lastCallSpeed: codexPlusUsageMagpieLastSpeed(payload.rows, id),
-      agent: "codex",
-      input: snapshot.input,
-      output: snapshot.output,
-      cached: snapshot.cached,
-      reasoning: snapshot.reasoning,
-      total: snapshot.total,
-      calls: snapshot.calls,
-      cost: snapshot.cost,
-      source: "magpie",
-    };
-  }
-
-  async function codexPlusUsageLoadMagpieTask(threadId) {
-    const state = codexPlusUsageState;
-    const url = new URL(codexPlusUsageMagpieTaskUsageUrlPrefix + encodeURIComponent(threadId));
-    const page = await codexPlusUsageBridgeGetJson(url.href);
-    const task = codexPlusUsageMagpieTaskSession(page, threadId);
-    if (!task || state.disposed) return task;
-
-    if (task.lastCallSpeed == null) {
-      const cached = state.magpieSpeeds.get(task.id);
-      // 可测速的请求数和解码总时长未变时，无需在每次轮询中重复翻页。
-      if (cached && cached.decodeN === page.decode_n && cached.decodeMs === page.decode_ms) {
-        task.lastCallSpeed = cached.speed;
-        return task;
-      }
-      // 只为测速回查更早的请求，任务用量仍取首页的近 7 天统计。
-      url.searchParams.set("period", "all");
-      url.searchParams.set("limit", "100");
-      let offset = page.rows?.length || 0;
-      try {
-        while (!state.disposed && state.threadId === task.id) {
-          url.searchParams.set("offset", String(offset));
-          const older = await codexPlusUsageBridgeGetJson(url.href);
-          task.lastCallSpeed = codexPlusUsageMagpieLastSpeed(older.rows, task.id);
-          if (task.lastCallSpeed != null || !older.rows?.length || !older.decode_n) break;
-          offset += older.rows.length;
-          if (!(offset < older.total)) break;
-        }
-      } catch {
-        task.lastCallSpeed = cached?.speed ?? null;
-        return task;
-      }
-    }
-    if (!state.disposed && state.threadId === task.id) {
-      state.magpieSpeeds.set(task.id, { speed: task.lastCallSpeed, decodeN: page.decode_n, decodeMs: page.decode_ms });
-      codexPlusUsageTrimMap(state.magpieSpeeds, codexPlusUsageMaxTurns, task.id);
-    }
-    return task;
-  }
-
   function codexPlusUsageAbsoluteUrl(value) {
     if (!value) return "";
     try {
@@ -1703,503 +1526,64 @@ SOFTWARE.
     }
   }
 
-  async function codexPlusUsageServiceGetJson(services, url) {
-    if (!services?.httpFetch || typeof services.httpFetch.fetch !== "function") {
-      throw new Error("HTTP fetch service 不可用");
-    }
-    const requestId = `tokenlens-magpie-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    const result = await services.httpFetch.fetch(requestId, {
-      url,
-      method: "GET",
-      headers: {},
-      retry: false,
-    });
-    if (!result?.response) throw new Error(result?.error || "HTTP fetch service 未返回响应");
-    if (!result.response.ok) throw new Error(`Magpie 请求失败 (${result.response.status || 0})`);
+  async function codexPlusUsageRefreshGlobalUsage() {
+    const state = codexPlusUsageState;
+    const bounds = codexPlusUsageRangeBounds(state.range);
+    if (!bounds || state.disposed) return;
+    const key = [state.range, bounds.start, state.range === "custom" ? bounds.end : ""].join("/");
+    if (state.globalUsageKey === key && state.globalUsagePromise) return;
+    if (state.globalUsageKey !== key) state.globalUsageAggregate = null;
+    state.globalUsageKey = key;
+    state.globalUsageLoading = true;
+    state.globalUsageError = "";
+    const query = Promise.resolve().then(() => window.codexLauncher.call(
+      `/usage-range/${bounds.start}/${bounds.end}`, {},
+    ));
+    state.globalUsagePromise = query;
     try {
-      return await result.response.json();
+      const usage = await query;
+      if (!state.disposed && state.globalUsagePromise === query) state.globalUsageAggregate = usage;
+    } catch (error) {
+      if (state.globalUsagePromise === query) state.globalUsageError = String(error?.message || error);
     } finally {
-      result?.[Symbol.dispose]?.();
-    }
-  }
-
-  async function codexPlusUsageBridgeGetJson(url) {
-    try {
-      const services = await codexPlusUsageResolveAppServices();
-      if (services?.httpFetch) return await codexPlusUsageServiceGetJson(services, url);
-    } catch {
-      // 新宿主优先走官方 HTTP service；旧宿主继续尝试 renderer bridge。
-    }
-    const bridge = window.electronBridge;
-    if (!bridge || typeof bridge.sendMessageFromView !== "function") {
-      throw new Error("Electron bridge 不可用");
-    }
-    const requestId = `tokenlens-magpie-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    return new Promise((resolve, reject) => {
-      let settled = false;
-      let timer = 0;
-      const cleanup = () => {
-        if (timer) window.clearTimeout(timer);
-        window.removeEventListener?.("message", handler, true);
-      };
-      const settle = (data) => {
-        if (settled || !data || data.requestId !== requestId || data.type !== "fetch-response") return false;
-        settled = true;
-        cleanup();
-        const status = Number(data.status) || 0;
-        if (data.responseType !== "success" || status >= 400) {
-          reject(new Error(`Magpie 请求失败${status ? ` (${status})` : ""}`));
-          return true;
-        }
-        try {
-          const body = data.bodyJsonString ?? data.body ?? data.bodyJson ?? "{}";
-          resolve(typeof body === "string" ? JSON.parse(body) : body);
-        } catch (error) {
-          reject(error);
-        }
-        return true;
-      };
-      const handler = (event) => {
-        settle(event?.data);
-      };
-      window.addEventListener?.("message", handler, true);
-      timer = window.setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(new Error("Magpie 请求超时"));
-      }, codexPlusUsageMagpieTimeoutMs);
-      Promise.resolve(
-        bridge.sendMessageFromView({
-          type: "fetch",
-          method: "GET",
-          url,
-          requestId,
-        }),
-      )
-        .then(settle)
-        .catch((error) => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          reject(error);
-        });
-    });
-  }
-
-  function codexPlusUsageMagpieRetryDelayMs(failures) {
-    const count = Math.max(0, Math.floor(Number(failures) || 0));
-    const retries = Math.min(Math.max(0, count - 1), 4);
-    return Math.min(
-      codexPlusUsageMagpieRefreshMs * (2 ** retries),
-      codexPlusUsageMagpieRetryMaxMs,
-    );
-  }
-
-  async function codexPlusUsageRefreshMagpieUsage(force = false) {
-    const state = codexPlusUsageState;
-    if (state.disposed) return { ok: false, changed: false };
-    if (state.magpieUsagePromise) return state.magpieUsagePromise;
-    const now = Date.now();
-    if (
-      !force
-      && now - state.magpieUsageLastAttemptAt
-        < codexPlusUsageMagpieRetryDelayMs(state.magpieUsageFailureCount)
-    ) {
-      return { ok: state.magpieUsage.fetchedAt > 0, changed: false };
-    }
-    state.magpieUsageLastAttemptAt = now;
-    state.magpieUsagePromise = (async () => {
-      try {
-        const taskId = codexPlusUsageNormalizeThreadId(state.threadId);
-        const [weekResult, todayResult, taskResult] = await Promise.allSettled([
-          codexPlusUsageBridgeGetJson(codexPlusUsageMagpieUsageUrl),
-          codexPlusUsageBridgeGetJson(codexPlusUsageMagpieTodayUsageUrl),
-          taskId ? codexPlusUsageLoadMagpieTask(taskId) : null,
-        ]);
-        const snapshots = new Map();
-        const errors = [];
-        if (weekResult.status === "fulfilled") {
-          for (const [dateKey, snapshot] of codexPlusUsageMagpieSnapshots(weekResult.value)) {
-            snapshots.set(dateKey, snapshot);
-          }
-        } else {
-          errors.push(String(weekResult.reason?.message || weekResult.reason));
-        }
-        if (todayResult.status === "fulfilled") {
-          const today = codexPlusUsageMagpieTodaySnapshot(todayResult.value);
-          if (today) snapshots.set(today.dateKey, today);
-        } else {
-          errors.push(String(todayResult.reason?.message || todayResult.reason));
-        }
-        const sessions = new Map();
-        if (taskResult.status === "fulfilled") {
-          const task = taskResult.value;
-          if (task) sessions.set(task.id, task);
-        } else {
-          errors.push(`当前任务: ${String(taskResult.reason?.message || taskResult.reason)}`);
-        }
-        if (!snapshots.size) throw new Error(errors.join("；") || "Magpie 未返回可用用量");
-        if (state.disposed) return { ok: false, changed: false };
-        let changed = state.magpieUsage.snapshots.size !== snapshots.size
-          || state.magpieUsage.sessions.size !== sessions.size;
-        for (const [dateKey, snapshot] of snapshots) {
-          const previous = state.magpieUsage.snapshots.get(dateKey);
-          if (
-            previous?.total !== snapshot.total
-            || previous?.input !== snapshot.input
-            || previous?.output !== snapshot.output
-            || previous?.cached !== snapshot.cached
-            || previous?.calls !== snapshot.calls
-          ) {
-            changed = true;
-          }
-        }
-        for (const [id, session] of sessions) {
-          const previous = state.magpieUsage.sessions.get(id);
-          if (
-            previous?.lastCallSpeed !== session.lastCallSpeed
-            || previous?.total !== session.total
-            || previous?.input !== session.input
-            || previous?.output !== session.output
-            || previous?.cached !== session.cached
-            || previous?.calls !== session.calls
-          ) {
-            changed = true;
-          }
-        }
-        state.magpieUsage = { fetchedAt: Date.now(), snapshots, sessions };
-        state.dailyLedger = codexPlusUsageMergeDailyLedger(state.dailyLedger, snapshots);
-        state.magpieUsageFailureCount = 0;
-        state.magpieUsageError = "";
-        return { ok: true, changed };
-      } catch (error) {
-        if (!state.disposed) {
-          state.magpieUsageFailureCount = Math.max(
-            0,
-            Number(state.magpieUsageFailureCount) || 0,
-          ) + 1;
-          state.magpieUsageError = String(error?.message || error);
-        }
-        return { ok: false, changed: false, error: state.magpieUsageError };
-      } finally {
-        state.magpieUsageLastAttemptAt = Date.now();
-        state.magpieUsagePromise = null;
+      if (!state.disposed && state.globalUsagePromise === query) {
+        state.globalUsageLoading = false;
+        state.globalUsagePromise = null;
+        codexPlusUsageRender(codexPlusUsageTurnSnapshot(state.turns.get(state.threadId), Date.now()));
       }
-    })();
-    return state.magpieUsagePromise;
-  }
-
-  function codexPlusUsageGlobalDateKeys(startAt, endAt) {
-    if (!Number.isFinite(startAt) || !Number.isFinite(endAt) || endAt < startAt) return [];
-    const dayMs = 24 * 60 * 60 * 1000;
-    let cursor = codexPlusUsageBeijingDayStart(startAt);
-    const last = codexPlusUsageBeijingDayStart(endAt);
-    const keys = [];
-    while (cursor <= last && keys.length < 370) {
-      keys.push(codexPlusUsageBeijingDateKey(cursor));
-      cursor += dayMs;
     }
-    return keys;
-  }
-
-  function codexPlusUsageNormalizeGlobalDay(snapshot, source = "daily") {
-    if (!snapshot || !Number.isFinite(codexPlusUsageNumber(snapshot.total))) return null;
-    const rawInput = codexPlusUsageNumber(snapshot.input) ?? 0;
-    const cached = codexPlusUsageNumber(snapshot.cached) ?? codexPlusUsageNumber(snapshot.cache_read) ?? 0;
-    const output = codexPlusUsageNumber(snapshot.output) ?? 0;
-    const magpie = source === "magpie"
-      || snapshot.usageSource === "magpie"
-      || snapshot.source === "magpie";
-    // Magpie 的 input 是非缓存输入；本地日报的 input 是含缓存的总输入。
-    const input = magpie ? rawInput : Math.max(0, rawInput - cached);
-    return {
-      input,
-      cached,
-      output,
-      inputTotal: input + cached,
-      total: codexPlusUsageNumber(snapshot.total),
-      calls: codexPlusUsageNumber(snapshot.calls) ?? 0,
-    };
-  }
-
-  function codexPlusUsageEmptyDailyLedger() {
-    return { version: codexPlusUsageDailyLedgerVersion, days: {} };
-  }
-
-  function codexPlusUsageNormalizeDailyLedgerDay(snapshot, at = 0) {
-    const day = codexPlusUsageNormalizeGlobalDay(snapshot, "magpie");
-    if (!day) return null;
-    return {
-      input: day.input,
-      cached: day.cached,
-      output: day.output,
-      total: day.total,
-      calls: day.calls,
-      source: "magpie",
-      at: codexPlusUsageNumber(at) ?? 0,
-    };
-  }
-
-  function codexPlusUsageReadDailyLedger(storage) {
-    const empty = codexPlusUsageEmptyDailyLedger();
-    try {
-      const store = storage ?? globalThis.localStorage;
-      const parsed = JSON.parse(store?.getItem?.(codexPlusUsageDailyLedgerKey) || "null");
-      if (parsed?.version !== codexPlusUsageDailyLedgerVersion || !parsed?.days) return empty;
-      for (const [dateKey, value] of Object.entries(parsed.days)) {
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) continue;
-        const day = codexPlusUsageNormalizeDailyLedgerDay(value, value?.at);
-        if (day) empty.days[dateKey] = day;
-      }
-    } catch {
-      // 存储不可读或内容损坏时从空账本开始，不影响实时 Magpie。
-    }
-    return empty;
-  }
-
-  function codexPlusUsageWriteDailyLedger(ledger, storage) {
-    try {
-      const store = storage ?? globalThis.localStorage;
-      store?.setItem?.(codexPlusUsageDailyLedgerKey, JSON.stringify(ledger));
-    } catch {
-      // 配额或隐私模式禁止写入时保留内存账本。
-    }
-    return ledger;
-  }
-
-  function codexPlusUsageMergeDailyLedger(
-    ledger,
-    snapshots,
-    now = Date.now(),
-    storage,
-  ) {
-    const base = ledger?.version === codexPlusUsageDailyLedgerVersion && ledger?.days
-      ? ledger
-      : codexPlusUsageReadDailyLedger(storage);
-    const days = { ...base.days };
-    const timestamp = Number.isFinite(now) ? now : Date.now();
-    let changed = false;
-    for (const [dateKey, snapshot] of snapshots || []) {
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) continue;
-      const next = codexPlusUsageNormalizeDailyLedgerDay(snapshot, timestamp);
-      if (!next) continue;
-      const previous = days[dateKey];
-      const merged = {
-        input: Math.max(previous?.input ?? 0, next.input),
-        cached: Math.max(previous?.cached ?? 0, next.cached),
-        output: Math.max(previous?.output ?? 0, next.output),
-        total: Math.max(previous?.total ?? 0, next.total),
-        calls: Math.max(previous?.calls ?? 0, next.calls),
-        source: "magpie",
-        at: timestamp,
-      };
-      // 分开取最大值后重算总量，避免回退源只更新部分字段时出现缩水。
-      merged.total = Math.max(merged.total, merged.input + merged.cached + merged.output);
-      if (
-        previous
-        && previous.input === merged.input
-        && previous.cached === merged.cached
-        && previous.output === merged.output
-        && previous.total === merged.total
-        && previous.calls === merged.calls
-      ) {
-        continue;
-      }
-      days[dateKey] = merged;
-      changed = true;
-    }
-    const keys = Object.keys(days).sort();
-    if (keys.length > codexPlusUsageDailyLedgerMaxDays) {
-      for (const key of keys.slice(0, keys.length - codexPlusUsageDailyLedgerMaxDays)) delete days[key];
-      changed = true;
-    }
-    const next = { version: codexPlusUsageDailyLedgerVersion, days };
-    if (changed) codexPlusUsageWriteDailyLedger(next, storage);
-    return next;
-  }
-
-  function codexPlusUsageGlobalAggregate(
-    range,
-    now = Date.now(),
-    api = window[codexPlusUsageGlobalApiKey],
-    magpieUsage = codexPlusUsageState.magpieUsage,
-  ) {
-    const bounds = codexPlusUsageRangeBounds(range, now);
-    if (!bounds) return null;
-    if (!codexPlusUsageIsGlobalRange(range)) return null;
-    const keys = codexPlusUsageGlobalDateKeys(bounds.start, bounds.end);
-    if (!keys.length) return null;
-    const maxAge = Number.isFinite(codexPlusUsageState.magpieUsageMaxAgeMs)
-      ? codexPlusUsageState.magpieUsageMaxAgeMs
-      : 30_000;
-    const magpieFresh = !!magpieUsage?.fetchedAt
-      && now >= magpieUsage.fetchedAt
-      && now - magpieUsage.fetchedAt <= maxAge
-      && typeof magpieUsage.snapshots?.get === "function";
-    const dailyLedger = codexPlusUsageState.dailyLedger?.days
-      ? codexPlusUsageState.dailyLedger
-      : null;
-    const ledgerAvailable = !!dailyLedger?.days && Object.keys(dailyLedger.days).length > 0;
-    const dailyAvailable = typeof api?.getSnapshot === "function";
-    if (!magpieFresh && !ledgerAvailable && !dailyAvailable) return null;
-    const aggregate = {
-      total: 0,
-      input: 0,
-      output: 0,
-      cached: 0,
-      inputTotal: 0,
-      calls: 0,
-      hitRate: null,
-    };
-    let available = 0;
-    let magpieDays = 0;
-    let ledgerDays = 0;
-    let dailyDays = 0;
-    for (const key of keys) {
-      const magpieSnapshot = magpieFresh ? magpieUsage.snapshots.get(key) : null;
-      const magpieDay = codexPlusUsageNormalizeGlobalDay(magpieSnapshot, "magpie");
-      if (magpieDay) {
-        available += 1;
-        magpieDays += 1;
-        aggregate.total += magpieDay.total;
-        aggregate.input += magpieDay.input;
-        aggregate.output += magpieDay.output;
-        aggregate.cached += magpieDay.cached;
-        aggregate.inputTotal += magpieDay.inputTotal;
-        aggregate.calls += magpieDay.calls;
-        continue;
-      }
-      const ledgerDay = codexPlusUsageNormalizeGlobalDay(dailyLedger?.days?.[key], "magpie");
-      if (ledgerDay) {
-        available += 1;
-        ledgerDays += 1;
-        aggregate.total += ledgerDay.total;
-        aggregate.input += ledgerDay.input;
-        aggregate.output += ledgerDay.output;
-        aggregate.cached += ledgerDay.cached;
-        aggregate.inputTotal += ledgerDay.inputTotal;
-        aggregate.calls += ledgerDay.calls;
-        continue;
-      }
-      if (!dailyAvailable) continue;
-      const snapshot = api.getSnapshot(key);
-      if (snapshot?.dateKey !== key || !Number.isFinite(snapshot?.total)) continue;
-      const dailyDay = codexPlusUsageNormalizeGlobalDay(snapshot, "daily");
-      if (!dailyDay) continue;
-      available += 1;
-      const isMagpie = snapshot.usageSource === "magpie" || snapshot.source === "magpie";
-      if (isMagpie) magpieDays += 1;
-      else dailyDays += 1;
-      aggregate.total += dailyDay.total;
-      aggregate.input += dailyDay.input;
-      aggregate.output += dailyDay.output;
-      aggregate.cached += dailyDay.cached;
-      aggregate.inputTotal += dailyDay.inputTotal;
-      aggregate.calls += dailyDay.calls;
-    }
-    codexPlusUsageState.globalUsageCoverage = { available, total: keys.length };
-    codexPlusUsageState.globalUsageSourceCoverage = { magpie: magpieDays, ledger: ledgerDays, daily: dailyDays };
-    const result = available ? aggregate : null;
-    if (result) {
-      result.hitRate = result.inputTotal > 0
-        ? Math.min(1, result.cached / result.inputTotal)
-        : null;
-    }
-    codexPlusUsageState.globalUsageAggregate = result;
-    return result;
-  }
-
-  function codexPlusUsageGlobalTotal(...args) {
-    return codexPlusUsageGlobalAggregate(...args)?.total ?? null;
-  }
-
-  async function codexPlusUsageRefreshGlobalUsage(force = false) {
-    if (codexPlusUsageState.globalUsagePromise) return codexPlusUsageState.globalUsagePromise;
-    const threadId = codexPlusUsageState.threadId;
-    codexPlusUsageState.globalUsageLoading = true;
-    codexPlusUsageState.globalUsageError = "";
-    codexPlusUsageState.globalUsagePromise = (async () => {
-      const magpie = await codexPlusUsageRefreshMagpieUsage(force);
-      const aggregate = codexPlusUsageGlobalAggregate(codexPlusUsageState.range);
-      if (!aggregate && !magpie.ok) {
-        throw new Error(magpie.error
-          ? `Magpie 不可用，且没有本地账本或日报：${magpie.error}`
-          : "没有可用的每日消耗数据源");
-      }
-      codexPlusUsageState.globalUsageError = magpie.ok
-        ? ""
-        : `Magpie 不可用，已回退 TokenLens 本地账本/日报：${magpie.error || "未知错误"}`;
-    })().catch((error) => {
-      codexPlusUsageState.globalUsageError = String(error?.message || error);
-    }).finally(() => {
-      codexPlusUsageState.globalUsageLoading = false;
-      codexPlusUsageState.globalUsagePromise = null;
-      if (codexPlusUsageState.disposed) return;
-      const currentId = codexPlusUsageState.threadId;
-      codexPlusUsageRender(codexPlusUsageTurnSnapshot(codexPlusUsageState.turns.get(currentId), Date.now()));
-      // 切换会话时的强制刷新可能复用了上一个会话的请求。
-      if (currentId && currentId !== threadId && !document.hidden) return codexPlusUsageRefreshGlobalUsage(true);
-    });
-    return codexPlusUsageState.globalUsagePromise;
-  }
-
-  function codexPlusUsageTaskUsage(snapshot, now = Date.now()) {
-    const local = snapshot?.usage || null;
-    const state = codexPlusUsageState;
-    const maxAge = Number.isFinite(state.magpieUsageMaxAgeMs)
-      ? state.magpieUsageMaxAgeMs
-      : 30_000;
-    const fresh = !!state.magpieUsage?.fetchedAt
-      && now >= state.magpieUsage.fetchedAt
-      && now - state.magpieUsage.fetchedAt <= maxAge
-      && typeof state.magpieUsage.sessions?.get === "function";
-    const session = fresh ? state.magpieUsage.sessions.get(state.threadId) : null;
-    if (!local && !session) return null;
-    const localCached = codexPlusUsageNumber(local?.cached) ?? 0;
-    const localInput = Math.max(0, (codexPlusUsageNumber(local?.input) ?? 0) - localCached);
-    const input = Math.max(localInput, codexPlusUsageNumber(session?.input) ?? 0);
-    const cached = Math.max(localCached, codexPlusUsageNumber(session?.cached) ?? 0);
-    const output = Math.max(
-      codexPlusUsageNumber(local?.output) ?? 0,
-      codexPlusUsageNumber(session?.output) ?? 0,
-    );
-    const inputTotal = input + cached;
-    return {
-      input,
-      cached,
-      output,
-      total: inputTotal + output,
-      hitRate: inputTotal > 0 ? Math.min(1, cached / inputTotal) : null,
-      calls: Math.max(
-        codexPlusUsageNumber(snapshot?.samples) ?? 0,
-        codexPlusUsageNumber(session?.calls) ?? 0,
-      ),
-      source: session ? "magpie" : "local",
-    };
-  }
-
-  function codexPlusUsageSelectedUsage(snapshot) {
-    if (codexPlusUsageState.range === "task") return codexPlusUsageTaskUsage(snapshot);
-    return codexPlusUsageGlobalAggregate(codexPlusUsageState.range);
   }
 
   function codexPlusUsageSelectedConsumption(snapshot) {
-    const text = codexPlusUsageText();
-    const usage = codexPlusUsageSelectedUsage(snapshot);
-    if (codexPlusUsageState.range === "task") {
-      return { label: text.labels.task, value: usage?.total ?? null, usage };
+    const state = codexPlusUsageState;
+    const labels = codexPlusUsageText().labels;
+    const label = labels[state.range] || labels.custom;
+    let source = state.globalUsageAggregate;
+    if (state.range === "task") {
+      source = state.taskUsage;
+      if (snapshot?.usage) {
+        const turn = state.turns.get(state.threadId);
+        const previous = source?.lastTurn === turn?.turnId ? source?.last : null;
+        if (snapshot.usage.total > (previous?.total ?? 0)) {
+          const totals = {};
+          for (const field of ["input", "cached", "output", "total"]) {
+            totals[field] = (source?.[field] ?? 0) + snapshot.usage[field] - (previous?.[field] ?? 0);
+          }
+          source = totals;
+        }
+      }
+    } else if (!codexPlusUsageRangeBounds(state.range)) {
+      source = null;
     }
-    const base = text.labels[codexPlusUsageState.range] || text.labels.custom;
-    const coverage = codexPlusUsageState.globalUsageCoverage;
-    const coverageLabel = coverage.total > coverage.available
-      ? `${base}（${coverage.available}/${coverage.total}）`
-      : base;
-    return {
-      label: coverageLabel,
-      value: usage?.total ?? null,
-      usage,
+    if (!source) return { label, value: null, usage: null };
+    const usage = {
+      input: Math.max(0, source.input - source.cached),
+      cached: source.cached,
+      output: source.output,
+      total: source.total,
+      hitRate: source.input > 0 ? Math.min(1, source.cached / source.input) : null,
     };
+    return { label, value: usage.total, usage };
   }
 
   function codexPlusUsageTrimMap(map, maximum, keepKey = "") {
@@ -2269,6 +1653,17 @@ SOFTWARE.
         const latestSamples = codexPlusUsageHistorySamples(result);
         codexPlusUsageState.historyThreadId = threadId;
         codexPlusUsageState.historySamples = latestSamples;
+        const lastTurn = latestSamples.at(-1)?.turnId;
+        const sums = { input: 0, cached: 0, output: 0, total: 0 };
+        const last = { ...sums };
+        for (const sample of latestSamples) {
+          for (const field of ["input", "cached", "output", "total"]) {
+            sums[field] += sample[field];
+            if (sample.turnId === lastTurn) last[field] += sample[field];
+          }
+          codexPlusUsageRememberSpeed(threadId, sample.output, sample.decodeMs, sample.observedAt);
+        }
+        codexPlusUsageState.taskUsage = latestSamples.length ? { ...sums, lastTurn, last } : null;
         codexPlusUsageState.historyFetchedAt = Date.now();
         codexPlusUsageSeedHistoryTurn(threadId);
       } catch (error) {
@@ -2377,8 +1772,8 @@ SOFTWARE.
       codexPlusUsageScheduleHistoryRetry(threadId);
     }
     if (codexPlusUsageState.threadId === threadId) {
-      if (method === "turn/completed" && codexPlusUsageState.magpieUsageFailureCount === 0) {
-        void codexPlusUsageRefreshGlobalUsage(true);
+      if (method === "turn/completed" && codexPlusUsageIsGlobalRange(codexPlusUsageState.range)) {
+        void codexPlusUsageRefreshGlobalUsage();
       }
       codexPlusUsageRender(codexPlusUsageTurnSnapshot(turn, Date.now()));
       codexPlusUsageSchedule(codexPlusUsageActiveTickMs);
@@ -2964,9 +2359,19 @@ SOFTWARE.
     codexPlusUsagePinChartToLatest(parts);
   }
 
+  function codexPlusUsageRememberSpeed(threadId, output, decodeMs, at) {
+    const speeds = codexPlusUsageState.lastSpeeds;
+    if (!(decodeMs >= codexPlusUsageSpeedMinimumDecodeMs && output >= codexPlusUsageSpeedMinimumOutputTokens)
+        || at <= (speeds.get(threadId)?.at ?? 0)) return;
+    const speed = codexPlusUsageDecodeSpeed(output, decodeMs);
+    if (speed > codexPlusUsageSpeedPeak) return;
+    speeds.set(threadId, { speed, at });
+    codexPlusUsageTrimMap(speeds, codexPlusUsageMaxTurns, threadId);
+  }
+
   function codexPlusUsageLastCallSpeed() {
     const state = codexPlusUsageState;
-    return state.magpieSpeeds.get(state.threadId)?.speed ?? null;
+    return state.lastSpeeds.get(state.threadId)?.speed ?? null;
   }
 
   function codexPlusUsageUpdateForecast(parts) {
@@ -3072,14 +2477,8 @@ SOFTWARE.
     parts.fields.consumption.textContent = consumptionLoading
       ? text.labels.loading
       : codexPlusUsageFormatCount(consumption.value);
-    const sources = codexPlusUsageState.globalUsageSourceCoverage;
-    parts.fields.consumption.title = globalRange
-      ? codexPlusUsageState.magpieUsageError
-        || codexPlusUsageState.globalUsageError
-        || (sources?.magpie > 0 ? text.labels.magpieLive : "")
-      : usage?.source === "magpie"
-        ? text.labels.taskMagpieLive
-        : codexPlusUsageState.historyError;
+    parts.fields.consumption.title = (globalRange ? codexPlusUsageState.globalUsageError : codexPlusUsageState.historyError)
+      || text.labels.localUsage;
     parts.tokenToggle.setAttribute("aria-expanded", String(codexPlusUsageState.tokenExpanded));
     parts.tokenPanel.hidden = !codexPlusUsageState.tokenExpanded;
     for (const button of parts.presets) {
@@ -3246,12 +2645,6 @@ SOFTWARE.
         codexPlusUsageState.historyError,
         codexPlusUsageState.globalUsageLoading,
         codexPlusUsageState.globalUsageError,
-        codexPlusUsageState.magpieUsageError,
-        codexPlusUsageState.globalUsageCoverage.available,
-        codexPlusUsageState.globalUsageCoverage.total,
-        codexPlusUsageState.globalUsageSourceCoverage.magpie,
-        codexPlusUsageState.globalUsageSourceCoverage.ledger,
-        codexPlusUsageState.globalUsageSourceCoverage.daily,
       ].join("|");
     }
     const consumption = codexPlusUsageSelectedConsumption(snapshot);
@@ -3278,10 +2671,6 @@ SOFTWARE.
       codexPlusUsageState.historyError,
       codexPlusUsageState.globalUsageLoading,
       codexPlusUsageState.globalUsageError,
-      codexPlusUsageState.magpieUsageError,
-      codexPlusUsageState.globalUsageSourceCoverage.magpie,
-      codexPlusUsageState.globalUsageSourceCoverage.ledger,
-      codexPlusUsageState.globalUsageSourceCoverage.daily,
       codexPlusUsageState.historyFetchedAt,
       codexPlusUsageState.toolExpanded,
       codexPlusUsageState.tokenExpanded,
@@ -3575,6 +2964,7 @@ SOFTWARE.
         codexPlusUsageState.range = "task";
         codexPlusUsageState.historyThreadId = "";
         codexPlusUsageState.historySamples = [];
+        codexPlusUsageState.taskUsage = null;
         codexPlusUsageState.logLimits = [];
         codexPlusUsageState.historyFetchedAt = 0;
         codexPlusUsageState.historyLoading = false;
@@ -3638,7 +3028,7 @@ SOFTWARE.
       codexPlusUsageUpdateForecast(popoverParts);
     }
     if (placement?.threadId) {
-      if (placement.threadChanged && !codexPlusUsageState.turns.has(placement.threadId)) {
+      if (placement.threadChanged) {
         void codexPlusUsageLoadHistory();
       }
       void codexPlusUsageRefreshLiveContext(placement.threadId, placement.threadChanged).then((updated) => {
@@ -3654,15 +3044,11 @@ SOFTWARE.
     const activeTurn = !!turn && turn.completedAt == null
       && ((turn.activeTools?.size || 0) > 0
         || (Number.isFinite(turn.lastEventAt) && now - turn.lastEventAt <= codexPlusUsageStaleTickMs));
-    const magpieInterval = popoverOpen || activeTurn ? codexPlusUsageMagpieRefreshMs : 10_000;
-    const magpieReady = now >= (codexPlusUsageState.magpieUsageLastAttemptAt || 0)
-      + codexPlusUsageMagpieRetryDelayMs(codexPlusUsageState.magpieUsageFailureCount);
-    const shouldForceMagpie = !!(placement?.threadChanged && codexPlusUsageState.magpieUsageFailureCount === 0);
-    if (placement?.threadId && !document.hidden && (popoverOpen || shouldForceMagpie || (magpieReady && now - (codexPlusUsageState.magpieUsage?.fetchedAt || 0) >= magpieInterval))) {
-      void codexPlusUsageRefreshGlobalUsage(shouldForceMagpie);
+    if (placement && !document.hidden && codexPlusUsageIsGlobalRange(codexPlusUsageState.range)) {
+      void codexPlusUsageRefreshGlobalUsage();
     }
     codexPlusUsageSchedule(popoverOpen
-      ? codexPlusUsageMagpieRefreshMs
+      ? codexPlusUsageLiveContextRefreshMs
       : activeTurn && !document.hidden
         ? codexPlusUsageActiveTickMs
         : codexPlusUsageIdleTickMs);
@@ -3732,14 +3118,7 @@ SOFTWARE.
       codexPlusUsageState.globalUsageError = "";
       codexPlusUsageState.globalUsagePromise = null;
       codexPlusUsageState.globalUsageAggregate = null;
-      codexPlusUsageState.globalUsageCoverage = { available: 0, total: 0 };
-      codexPlusUsageState.globalUsageSourceCoverage = { magpie: 0, ledger: 0, daily: 0 };
-      codexPlusUsageState.magpieUsage = { fetchedAt: 0, snapshots: new Map(), sessions: new Map() };
-      codexPlusUsageState.magpieSpeeds.clear();
-      codexPlusUsageState.magpieUsageLastAttemptAt = 0;
-      codexPlusUsageState.magpieUsageFailureCount = 0;
-      codexPlusUsageState.magpieUsagePromise = null;
-      codexPlusUsageState.magpieUsageError = "";
+      codexPlusUsageState.lastSpeeds.clear();
       codexPlusUsageState.appServicesPromise = null;
       codexPlusUsageState.lastFingerprint = "";
 
