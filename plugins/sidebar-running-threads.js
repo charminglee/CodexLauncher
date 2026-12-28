@@ -15,17 +15,16 @@ style.textContent = `
     z-index: 5;
     padding-block: 4px;
     margin-block: -4px;
-    container-type: scroll-state;
   }
-  /* 仅在吸顶时遮住滚过的会话，平时透出原生侧栏背景。 */
-  @container scroll-state(stuck: top) {
-    .launcher-running-threads::before {
-      content: '';
-      position: absolute;
-      inset: 0;
-      z-index: -1;
-      background: var(--color-surface, var(--color-token-main-surface-primary, Canvas));
-    }
+  /* 让滚过置顶分组下沿的原生内容逐步裁掉，保留侧栏本身的背景。 */
+  @keyframes launcher-sidebar-clip {
+    from { clip-path: inset(0); }
+    to { clip-path: inset(100% 0 0); }
+  }
+  .launcher-running-threads:not(:empty) ~ .contents > * {
+    animation: launcher-sidebar-clip linear forwards;
+    animation-timeline: view(block var(--launcher-sticky-height, 0px) 0px);
+    animation-range: exit-crossing 0% exit-crossing 100%;
   }
   .launcher-running-list {
     max-height: min(30vh, calc(5 * var(--height-token-row)));
@@ -113,7 +112,9 @@ function render(scroll, root) {
   root.render(tree);
 }
 
-function unmount(scroll, { root, host }) {
+function unmount(scroll, { root, host, resize }) {
+  resize.disconnect();
+  scroll.style.removeProperty('--launcher-sticky-height');
   root.unmount();
   host.remove();
   mounts.delete(scroll);
@@ -139,7 +140,11 @@ function refresh() {
       if (nav) nav.after(host);
       else container.prepend(host);
       const root = modules.V69c.exports.createRoot(host, { identifierPrefix: 'launcher-running-' });
-      mounts.set(scroll, { root, host });
+      const resize = new ResizeObserver(([entry]) => {
+        scroll.style.setProperty('--launcher-sticky-height', `${entry.borderBoxSize[0].blockSize}px`);
+      });
+      resize.observe(host, { box: 'border-box' });
+      mounts.set(scroll, { root, host, resize });
     }
     render(scroll, mounts.get(scroll).root);
   }
