@@ -43,8 +43,7 @@ SOFTWARE.
   const codexPlusUsageStatusLineId = "codex-plus-throughput-statusline";
   const codexPlusUsagePopoverId = "codex-plus-throughput-popover";
   const codexPlusUsageStyleId = "codex-plus-throughput-statusline-style";
-  const codexPlusUsageVersion = 50;
-  const codexPlusUsageThemeKey = "tokenlens-theme";
+  const codexPlusUsageVersion = 52;
   const codexPlusUsageGlobalApiKey = "__codexDailyTokenUsage";
   const codexPlusUsageDailyLedgerKey = "tokenlens-daily-usage";
   const codexPlusUsageDailyLedgerVersion = 1;
@@ -103,7 +102,8 @@ SOFTWARE.
     hideTimer: 0,
     toolExpanded: false,
     tokenExpanded: false,
-    theme: codexPlusUsageReadTheme(),
+    hostTheme: null,
+    theme: null,
     range: "task",
     customStart: "",
     customEnd: "",
@@ -128,8 +128,11 @@ SOFTWARE.
     magpieUsageMaxAgeMs: 30_000,
     magpieUsagePromise: null,
     magpieUsageError: "",
+    prices: null,
+    priceRefreshAt: 0,
     appServicesPromise: null,
     quotaRefreshAt: 0,
+    forecast: null,
     nativeLimits: [],
     logLimits: [],
     nativeMessageHandler: null,
@@ -157,6 +160,12 @@ SOFTWARE.
         quotaMissingTitle: (label) => `Codex 未提供 ${label} 额度数据`,
         quotaRemaining: (label, value) => `${label} 剩余 ${value}`,
         quotaReset: (time) => `${time} 重置`,
+        forecast: {
+          title: "额度预测", units: "Token 含缓存 · API 等价美元", windows: ["5 小时", "7 天"],
+          left: "剩余", total: "总计", previous: "上期估算", low: "样本较少",
+          missing: "Codex 暂未提供额度数据", waiting: "等待更多用量记录", unmatched: "本地没有匹配的额度记录",
+          offline: "暂时无法读取 Codex 本地用量", unpriced: "美元仅含有定价的请求",
+        },
         labels: {
           title: "最近实测请求速度",
           tool: "工具执行",
@@ -226,6 +235,12 @@ SOFTWARE.
       quotaMissingTitle: (label) => `Codex did not report the ${label.toLowerCase()} limit`,
       quotaRemaining: (label, value) => `${label} remaining ${value}`,
       quotaReset: (time) => `Resets ${time}`,
+      forecast: {
+        title: "Quota forecast", units: "Tokens incl. cache · API USD", windows: ["5 hours", "7 days"],
+        left: "Left", total: "Total", previous: "Prior", low: "Early",
+        missing: "No quota reported by Codex", waiting: "Waiting for more usage", unmatched: "No matching local quota records",
+        offline: "Local Codex usage unavailable", unpriced: "USD excludes unpriced calls",
+      },
       labels: {
         title: "Last measured request speed",
         tool: "Tools",
@@ -288,27 +303,18 @@ SOFTWARE.
     };
   }
 
-  function codexPlusUsageNormalizeTheme(value) {
-    return value === "light" ? "light" : "dark";
+  function codexPlusUsageSyncTheme(card) {
+    const theme = card.closest("[data-theme]")?.dataset.theme;
+    const host = theme === "light" || theme === "dark"
+      ? theme
+      : window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    // 手动切换只覆盖本次显示偏好，Codex 切换主题后恢复跟随。
+    if (host === codexPlusUsageState.hostTheme) return;
+    codexPlusUsageState.hostTheme = host;
+    codexPlusUsageApplyTheme(host);
   }
 
-  function codexPlusUsageReadTheme() {
-    try {
-      return codexPlusUsageNormalizeTheme(localStorage.getItem(codexPlusUsageThemeKey));
-    } catch {
-      return "dark";
-    }
-  }
-
-  function codexPlusUsageWriteTheme(theme) {
-    try {
-      localStorage.setItem(codexPlusUsageThemeKey, theme);
-    } catch {
-    }
-  }
-
-  function codexPlusUsageApplyTheme(theme) {
-    const next = codexPlusUsageNormalizeTheme(theme);
+  function codexPlusUsageApplyTheme(next) {
     codexPlusUsageState.theme = next;
     const popover = codexPlusUsageState.popover;
     if (popover) popover.dataset.theme = next;
@@ -322,12 +328,6 @@ SOFTWARE.
     toggle.title = label;
   }
 
-  function codexPlusUsageSetTheme(theme) {
-    const next = codexPlusUsageNormalizeTheme(theme);
-    codexPlusUsageWriteTheme(next);
-    codexPlusUsageApplyTheme(next);
-  }
-
   function codexPlusUsageInstallStyle() {
     const existing = document.getElementById(codexPlusUsageStyleId);
     existing?.remove();
@@ -336,7 +336,7 @@ SOFTWARE.
     style.dataset.version = String(codexPlusUsageVersion);
     style.dataset.codexPlusExt = "user-throughput-statusline";
     style.textContent = `
-      #${codexPlusUsageStatusLineId}{display:flex;align-items:center;justify-content:center;box-sizing:border-box;width:100%;margin:6px 0 0;padding:0 10px;font:inherit;font-size:12px;line-height:17px;color:var(--color-token-text-secondary,rgba(205,205,215,.95));color:color-mix(in srgb,var(--color-token-text-primary,#dfdfdf) 82%,transparent);user-select:none}
+      #${codexPlusUsageStatusLineId}{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;box-sizing:border-box;width:100%;margin:6px 0 0;padding:0 10px;font:inherit;font-size:12px;line-height:17px;color:var(--color-token-text-secondary,rgba(205,205,215,.95));color:color-mix(in srgb,var(--color-token-text-primary,#dfdfdf) 82%,transparent);user-select:none}
       #${codexPlusUsageStatusLineId}[data-hidden="true"]{display:none}
       #${codexPlusUsageStatusLineId} .codex-plus-usage-speed{display:inline-flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:3px 5px;box-sizing:border-box;min-width:0;max-width:100%;padding:1px 7px;border:0;border-radius:6px;background:transparent;color:inherit;font:inherit;font-variant-numeric:tabular-nums;cursor:pointer;outline:none}
       #${codexPlusUsageStatusLineId} .codex-plus-usage-speed:hover{background:color-mix(in srgb,currentColor 8%,transparent)}
@@ -351,11 +351,31 @@ SOFTWARE.
       #${codexPlusUsageStatusLineId} .codex-plus-usage-consumption{display:inline-flex;align-items:center;gap:3px;opacity:1;white-space:nowrap}
       #${codexPlusUsageStatusLineId} .codex-plus-usage-hit::before,
       #${codexPlusUsageStatusLineId} .codex-plus-usage-consumption::before{content:"·";margin-right:5px;opacity:.55}
-      #${codexPlusUsageStatusLineId} .codex-plus-usage-quota{display:inline-flex;align-items:center;gap:8px;margin-inline-start:2px;padding-inline-start:7px;border-inline-start:1px solid color-mix(in srgb,currentColor 23%,transparent);line-height:13px;white-space:nowrap}
+      #${codexPlusUsageStatusLineId} .codex-plus-usage-quota{display:inline-flex;align-items:center;gap:8px;white-space:nowrap}
+      #${codexPlusUsageStatusLineId} .codex-plus-usage-quota::before{content:"";height:12px;margin-inline-start:-7px;border-inline-start:1px solid color-mix(in srgb,currentColor 23%,transparent)}
       #${codexPlusUsageStatusLineId} .codex-plus-usage-quota b{font-weight:550}
       #${codexPlusUsageStatusLineId} .codex-plus-usage-quota [data-quota-label]{opacity:.78}
       #codex-plus-throughput-popover{position:fixed;z-index:2147483400;box-sizing:border-box;width:min(280px,calc(100vw - 24px));max-height:min(76vh,560px);overflow:auto;padding:12px 10px 10px;border:1px solid #28243a;border-radius:4px;background:#181524;color:#e2e8f0;box-shadow:0 14px 38px rgba(0,0,0,.32);font:12px/1.45 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;font-variant-numeric:tabular-nums;pointer-events:auto;scrollbar-width:thin;color-scheme:dark;transition:background-color .15s ease,border-color .15s ease,color .15s ease}
       #codex-plus-throughput-popover[hidden]{display:none}
+      #codex-plus-throughput-popover[data-view="quota"]{width:min(300px,calc(100vw - 24px));padding:12px 14px;border-radius:10px}
+      #codex-plus-throughput-popover[data-view="quota"]>:not(.codex-plus-forecast),
+      #codex-plus-throughput-popover:not([data-view="quota"])>.codex-plus-forecast{display:none}
+      .codex-plus-forecast{--healthy:#45dab3;--warn:#fbbf24;--low:#fb818c;--muted:#b8b4ca}
+      [data-theme="light"]>.codex-plus-forecast{--healthy:#04785e;--warn:#a35b00;--low:#c42b3b;--muted:#596579}
+      .codex-plus-forecast header{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:2px 6px;font-size:13px;font-weight:650}
+      .codex-plus-forecast small{color:var(--muted);font-size:11px;font-weight:450}
+      .codex-plus-forecast section{--accent:var(--healthy);padding-top:10px}
+      .codex-plus-forecast section+section{margin-top:10px;border-top:1px solid color-mix(in srgb,currentColor 12%,transparent)}
+      .codex-plus-forecast section[data-level="warn"]{--accent:var(--warn)}
+      .codex-plus-forecast section[data-level="low"]{--accent:var(--low)}
+      .codex-plus-forecast strong{color:var(--accent);font-size:14px}
+      .codex-plus-forecast header small{margin-left:auto}
+      .codex-plus-forecast .quota-track{overflow:hidden;height:4px;border-radius:2px;background:color-mix(in srgb,currentColor 13%,transparent);margin:5px 0 6px}
+      .codex-plus-forecast .quota-track span{display:block;height:100%;background:var(--accent);border-radius:inherit}
+      .codex-plus-forecast .quota-line{display:grid;grid-template-columns:1fr auto auto;align-items:baseline;gap:3px 10px;font-size:13px;font-weight:600}
+      .codex-plus-forecast .quota-line+.quota-line{font-size:12px;font-weight:450;color:var(--muted)}
+      .codex-plus-forecast .quota-line span:last-child{min-width:68px;text-align:right}
+      .codex-plus-forecast .quota-line small{display:inline-block;margin-left:6px;white-space:nowrap}
       .codex-plus-throughput-popover-head{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:10px;min-height:20px;margin-bottom:8px;line-height:normal}
       .codex-plus-throughput-popover-head-left{display:flex;align-items:center;min-width:0;gap:6px}
       .codex-plus-throughput-popover-head-right{display:flex;align-items:baseline;justify-content:flex-start;gap:4px;min-width:0;overflow:hidden;text-align:left;white-space:nowrap}
@@ -1272,7 +1292,7 @@ SOFTWARE.
     const seen = new Set();
     const cumulatives = new Set();
     for (const row of rows) {
-      const observedAt = Date.parse(row?.observed_at || row?.observedAt || row?.timestamp || row?.created_at || "");
+      const observedAt = row?.observed_at_ms ?? Date.parse(row?.observed_at || row?.observedAt || row?.timestamp || row?.created_at || "");
       const usage = codexPlusUsageTokenTotals(row?.usage || row?.tokenUsage || row?.token_usage || row);
       if (!Number.isFinite(observedAt) || !usage) continue;
       const turnId = String(row?.turn_id || row?.turnId || "");
@@ -2430,8 +2450,10 @@ SOFTWARE.
     );
     consumption.title = codexPlusUsageText().labels.task;
     speed.appendChild(consumption);
-    const quotaGroup = document.createElement("span");
-    quotaGroup.className = "codex-plus-usage-quota";
+    const quotaGroup = document.createElement("button");
+    quotaGroup.type = "button";
+    quotaGroup.className = "codex-plus-usage-speed codex-plus-usage-quota";
+    quotaGroup.setAttribute("aria-describedby", codexPlusUsagePopoverId);
     const quota = codexPlusUsageText().quotaLabels.map((label) => {
       const item = document.createElement("span");
       const labelNode = document.createElement("span");
@@ -2442,10 +2464,10 @@ SOFTWARE.
       quotaGroup.appendChild(item);
       return { item, label, value };
     });
-    speed.appendChild(quotaGroup);
-    node.appendChild(speed);
+    node.append(speed, quotaGroup);
     const parts = {
       quota,
+      quotaGroup,
       speed: {
         item: speed,
         value,
@@ -2457,13 +2479,14 @@ SOFTWARE.
       },
     };
     codexPlusUsageState.parts = parts;
-    const show = () => codexPlusUsageShowPopover();
-    const hide = () => codexPlusUsageHidePopoverSoon();
-    speed.addEventListener("pointerenter", show);
-    speed.addEventListener("pointerleave", hide);
-    speed.addEventListener("focus", show);
-    speed.addEventListener("blur", hide);
-    speed.addEventListener("click", show);
+    for (const button of [speed, quotaGroup]) {
+      const show = () => codexPlusUsageShowPopover(button === quotaGroup);
+      button.addEventListener("pointerenter", show);
+      button.addEventListener("pointerleave", codexPlusUsageHidePopoverSoon);
+      button.addEventListener("focus", show);
+      button.addEventListener("blur", codexPlusUsageHidePopoverSoon);
+      button.addEventListener("click", show);
+    }
     return parts;
   }
 
@@ -2513,6 +2536,10 @@ SOFTWARE.
     popover.setAttribute("role", "dialog");
     popover.hidden = true;
     popover.innerHTML = `
+      <div class="codex-plus-forecast">
+        <header><span></span><small></small></header>
+        <div data-role="windows"></div>
+      </div>
       <div class="codex-plus-throughput-popover-head">
         <div class="codex-plus-throughput-popover-head-left">
           <button class="codex-plus-throughput-theme-toggle" type="button" role="switch" aria-checked="false" data-role="theme-toggle">
@@ -2602,6 +2629,7 @@ SOFTWARE.
     });
     const parts = {
       popover,
+      forecast: popover.querySelector(".codex-plus-forecast"),
       value: popover.querySelector('[data-role="value"]'),
       averageValue: popover.querySelector('[data-role="average-value"]'),
       themeToggle: popover.querySelector('[data-role="theme-toggle"]'),
@@ -2635,7 +2663,7 @@ SOFTWARE.
     parts.customStart.setAttribute("aria-label", text.labels.start);
     parts.customEnd.setAttribute("aria-label", text.labels.end);
     parts.themeToggle.addEventListener("click", () => {
-      codexPlusUsageSetTheme(codexPlusUsageState.theme === "light" ? "dark" : "light");
+      codexPlusUsageApplyTheme(codexPlusUsageState.theme === "light" ? "dark" : "light");
     });
     parts.toolToggle.addEventListener("click", () => {
       codexPlusUsageState.toolExpanded = !codexPlusUsageState.toolExpanded;
@@ -2941,9 +2969,73 @@ SOFTWARE.
     return state.magpieSpeeds.get(state.threadId)?.speed ?? null;
   }
 
+  function codexPlusUsageUpdateForecast(parts) {
+    const state = codexPlusUsageState;
+    const quota = codexPlusUsageQuotaSnapshot();
+    const text = codexPlusUsageText();
+    const labels = text.forecast;
+    const resets = quota.map((entry) => entry?.resetsAt);
+    const sameCycle = state.forecast && resets.every((at, i) =>
+      at === state.forecast.resets[i] || codexPlusUsageSameReset(at, state.forecast.resets[i]));
+    if (quota.some(Boolean) && (!sameCycle || Date.now() >= state.forecast.refreshAt)) {
+      const forecast = { resets, refreshAt: Infinity, rows: sameCycle ? state.forecast.rows : null };
+      state.forecast = forecast;
+      codexPlusUsageLoadForecast(quota)
+        .then((rows) => { forecast.rows = rows; })
+        .catch(() => { forecast.rows = quota.map(() => ({ error: "offline" })); })
+        .finally(() => {
+          if (state.disposed || state.forecast !== forecast) return;
+          forecast.refreshAt = Date.now() + (forecast.rows.some((row) => row?.error) ? 15_000 : 60_000);
+          if (!parts.popover.hidden && parts.popover.dataset.view === "quota") {
+            codexPlusUsageUpdateForecast(parts);
+            codexPlusUsagePositionPopover();
+          }
+        });
+    }
+    const rows = state.forecast?.rows;
+    parts.popover.setAttribute("aria-label", labels.title);
+    const fingerprint = JSON.stringify([quota, rows]);
+    if (parts.forecastFingerprint === fingerprint) return;
+    parts.forecastFingerprint = fingerprint;
+    const formatUsd = (value) => {
+      if (value == null) return "—";
+      return value > 0 && value < 0.01 ? "&lt;$0.01" : `$${value.toFixed(2)}`;
+    };
+    const sections = quota.map((limit, i) => {
+      if (!limit) return "";
+      const row = rows?.[i];
+      const remaining = limit.remaining;
+      const level = remaining <= 20 ? "low" : remaining <= 40 ? "warn" : "healthy";
+      const reset = limit.resetsAt ? text.quotaReset(new Date(limit.resetsAt * 1000).toLocaleString(undefined, {
+        month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
+      })) : "";
+      const line = (label, fraction, hint = "") => {
+        const tokens = fraction === 0 ? "0" : row?.tokens ? codexPlusUsageFormatCompactTokens(row.tokens * fraction) : "—";
+        const usd = fraction === 0 ? 0 : row?.dollars ? row.dollars * fraction : null;
+        return `<div class="quota-line"><span>${label}<small>${hint}</small></span><span>${tokens}</span><span>${formatUsd(usd)}</span></div>`;
+      };
+      const message = !rows ? text.labels.loading : labels[row?.error] || labels.waiting;
+      return `<section data-level="${level}">
+        <header>${labels.windows[i]}<small>${reset}</small><strong>${Number(remaining.toFixed(1))}%</strong></header>
+        <div class="quota-track"><span style="width:${remaining}%"></span></div>
+        ${row?.tokens || remaining === 0
+          ? line(labels.left, remaining / 100) + line(labels.total, 1, labels[row?.basis] || "")
+          : ""}
+        ${!row?.tokens ? `<small>${message}</small>` : row.unpriced ? `<small>${labels.unpriced}</small>` : ""}
+      </section>`;
+    }).join("");
+    parts.forecast.querySelector("header span").textContent = labels.title;
+    parts.forecast.querySelector("header small").textContent = labels.units;
+    parts.forecast.querySelector('[data-role="windows"]').innerHTML = sections || labels.missing;
+  }
+
   function codexPlusUsageUpdatePopover(snapshot) {
     const parts = codexPlusUsageState.popoverParts;
     if (!parts) return;
+    if (parts.popover.dataset?.view === "quota") {
+      if (!parts.popover.hidden) codexPlusUsageUpdateForecast(parts);
+      return;
+    }
     const text = codexPlusUsageText();
     const unavailable = text.unavailable;
     const speed = codexPlusUsageLastCallSpeed();
@@ -3015,9 +3107,14 @@ SOFTWARE.
     if (!parts.popover.hidden) codexPlusUsagePositionPopover();
   }
 
+  function codexPlusUsagePopoverAnchor() {
+    const { popover, parts } = codexPlusUsageState;
+    return popover?.dataset.view === "quota" ? parts?.quotaGroup : parts?.speed?.item;
+  }
+
   function codexPlusUsagePositionPopover() {
     const popover = codexPlusUsageState.popover;
-    const anchor = codexPlusUsageState.parts?.speed?.item;
+    const anchor = codexPlusUsagePopoverAnchor();
     if (!popover || popover.hidden || !anchor) return;
     const anchorRect = anchor.getBoundingClientRect();
     const cardRect = codexPlusUsageState.card?.getBoundingClientRect();
@@ -3051,26 +3148,27 @@ SOFTWARE.
     popover.style.top = `${Math.max(12, top)}px`;
   }
 
-  function codexPlusUsageShowPopover() {
+  function codexPlusUsageShowPopover(quota = false) {
     if (!codexPlusUsageEnabled()) return;
     clearTimeout(codexPlusUsageState.hideTimer);
     codexPlusUsageState.hideTimer = 0;
-    if (codexPlusUsageState.historyThreadId !== codexPlusUsageState.threadId) {
-      void codexPlusUsageLoadHistory();
+    if (!quota) {
+      if (codexPlusUsageState.historyThreadId !== codexPlusUsageState.threadId) void codexPlusUsageLoadHistory();
+      void codexPlusUsageRefreshGlobalUsage();
     }
-    void codexPlusUsageRefreshGlobalUsage();
     const parts = codexPlusUsageBuildPopover();
+    parts.popover.dataset.view = quota ? "quota" : "speed";
+    parts.popover.hidden = false;
     codexPlusUsageUpdatePopover(
       codexPlusUsageTurnSnapshot(codexPlusUsageState.turns.get(codexPlusUsageState.threadId), Date.now()),
     );
-    parts.popover.hidden = false;
-    codexPlusUsagePinChartToLatest(parts);
+    if (!quota) codexPlusUsagePinChartToLatest(parts);
     codexPlusUsagePositionPopover();
   }
 
   function codexPlusUsagePopoverHoverZone() {
     const popover = codexPlusUsageState.popover;
-    const anchor = codexPlusUsageState.parts?.speed?.item;
+    const anchor = codexPlusUsagePopoverAnchor();
     if (!popover || popover.hidden || !anchor) return null;
     const anchorRect = anchor.getBoundingClientRect();
     const popoverRect = popover.getBoundingClientRect();
@@ -3253,6 +3351,132 @@ SOFTWARE.
     codexPlusUsageRender(codexPlusUsageTurnSnapshot(state.turns.get(state.threadId), Date.now()));
   }
 
+  // 同一周期的额度上报时间可能相差一两秒。
+  function codexPlusUsageSameReset(a, b) {
+    return Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= 2;
+  }
+
+  // Models.dev OpenAI 标准价快照（2026-12-28），每百万 Token 的普通输入、缓存读取、输出、30 分钟写入美元价。
+  const codexPlusUsageBasePrices = {
+    "gpt-5.1": [1.25, 0.125, 10],
+    "gpt-5.2": [1.75, 0.175, 14],
+    "gpt-5.3-codex": [1.75, 0.175, 14],
+    "gpt-5.4": [2.5, 0.25, 15],
+    "gpt-5.4-mini": [0.75, 0.075, 4.5],
+    "gpt-5.5": [5, 0.5, 30],
+    "gpt-5.6": [5, 0.5, 30, 6.25],
+    "gpt-5.6-sol": [5, 0.5, 30, 6.25],
+    "gpt-5.6-terra": [2, 0.2, 12, 2.5],
+    "gpt-6-astra": [10, 1, 50, 12.5],
+    "gpt-6-sol": [2, 0.2, 10, 2.5],
+    "gpt-6-luna": [0.1, 0.01, 0.5, 0.125],
+    "gpt-6.1-sol": [2, 0.1, 10, 2.5],
+    "gpt-6.1-terra": [1, 0.05, 5, 1.25],
+    "gpt-6.2-sol": [2, 0.1, 10, 2.5],
+    "gpt-6.2-astra": [8, 0.4, 40, 10],
+    "gpt-6.3-astra": [8, 0.4, 40, 10],
+  };
+
+  async function codexPlusUsagePrices() {
+    const state = codexPlusUsageState;
+    const key = "tokenlens-openai-prices-v1";
+    if (!state.prices) {
+      state.prices = { ...codexPlusUsageBasePrices };
+      try {
+        const saved = JSON.parse(localStorage.getItem(key));
+        if (saved?.prices) {
+          Object.assign(state.prices, saved.prices);
+          state.priceRefreshAt = saved.at + 86_400_000;
+        }
+      } catch {}
+    }
+    if (Date.now() < state.priceRefreshAt) return state.prices;
+    state.priceRefreshAt = Date.now() + 3_600_000;
+    try {
+      const response = await fetch("https://models.dev/experimental/v2.0/providers/openai.json", {
+        credentials: "omit", referrerPolicy: "no-referrer", signal: AbortSignal.timeout(3000),
+      });
+      if (!response.ok) return state.prices;
+      const catalog = await response.json();
+      const prices = {};
+      for (const [id, model] of Object.entries(catalog.models)) {
+        if (!id.startsWith("gpt-")) continue;
+        const { input, output } = model.cost?.text || {};
+        const rates = [input?.price, input?.cache?.read, output?.price, input?.cache?.write?.["30m"] ?? input?.price];
+        if (!rates.every((value) => Number.isFinite(value) && value > 0)) continue;
+        prices[id] = rates;
+        const longInput = input.overrides?.find((tier) => tier.when?.context?.gt === 272000);
+        const longOutput = output.overrides?.find((tier) => tier.when?.context?.gt === 272000);
+        if (longInput?.price > 0 && longInput.cache?.read > 0 && longOutput?.price > 0) {
+          prices[id + ":long"] = [longInput.price, longInput.cache?.read, longOutput.price,
+            longInput.cache?.write?.["30m"] ?? longInput.price];
+        }
+      }
+      Object.assign(state.prices, prices);
+      state.priceRefreshAt = Date.now() + 86_400_000;
+      localStorage.setItem(key, JSON.stringify({ at: Date.now(), prices }));
+    } catch {
+      // 网络受限时使用上一次成功查询的价格或内置快照。
+    }
+    return state.prices;
+  }
+
+  function codexPlusUsageRequestCost(row, prices) {
+    const model = row.model.replace(/-\d{4}-\d{2}-\d{2}$/, "");
+    const base = prices[model];
+    if (!Array.isArray(base)) return null;
+    let [input, read, output, write = input] = base;
+    if (row.long) {
+      const tier = prices[model + ":long"];
+      if (tier) [input, read, output, write] = tier;
+      else if (Object.hasOwn(codexPlusUsageBasePrices, model) && !["gpt-5.1", "gpt-5.2", "gpt-5.3-codex", "gpt-5.4-mini"].includes(model)) {
+        input *= 2;
+        read *= 2;
+        write *= 2;
+        output *= 1.5;
+      }
+    }
+    const regular = Math.max(0, row.input - row.cached - row.write);
+    const cost = (regular * input + row.cached * read + row.write * write + row.output * output) / 1_000_000;
+    return Number.isFinite(cost) && cost > 0 ? cost : null;
+  }
+
+  async function codexPlusUsageLoadForecast(quota) {
+    const [result, prices] = await Promise.all([
+      window.codexLauncher.call("/quota-usage", {}),
+      codexPlusUsagePrices(),
+    ]);
+    return quota.map((limit, i) => {
+      if (!limit) return null;
+      const candidates = result.rows.filter((row) => row.minutes === (i ? 10_080 : 300)
+        && (!quota[1]?.resetsAt || codexPlusUsageSameReset(row.week, quota[1].resetsAt)));
+      let rows = candidates.filter((row) => codexPlusUsageSameReset(row.reset, limit.resetsAt));
+      let used = 100 - limit.remaining;
+      let basis = used < 5 ? "low" : "";
+      if (!i && quota[1]?.resetsAt && limit.resetsAt && (!rows.length || used < 5)) {
+        // 仅在同一周额度内借用已结束的短周期，避免跨账号和套餐外推。
+        const previous = candidates.filter((row) => row.reset * 1000 <= Date.now() && row.used >= 5);
+        const reset = Math.max(...previous.map((row) => row.reset));
+        if (Number.isFinite(reset)) {
+          rows = candidates.filter((row) => codexPlusUsageSameReset(row.reset, reset));
+          used = Math.max(...rows.map((row) => row.used));
+          basis = "previous";
+        }
+      }
+      if (!rows.length) return { error: "unmatched" };
+      if (used <= 0) return null;
+      let tokens = 0, dollars = 0, unpriced = false;
+      for (const row of rows) {
+        tokens += row.total;
+        const cost = codexPlusUsageRequestCost(row, prices);
+        if (cost == null) unpriced = true;
+        else dollars += cost;
+      }
+      const scale = 100 / used;
+      return { tokens: tokens * scale, dollars: dollars > 0 ? dollars * scale : null, unpriced, basis };
+    });
+  }
+
   function codexPlusUsageQuotaSnapshot() {
     const { nativeLimits, logLimits } = codexPlusUsageState;
     const now = Date.now();
@@ -3262,14 +3486,14 @@ SOFTWARE.
     const logged = logLimits.filter(valid);
     const nativeWeek = native.find((entry) => entry.windowDurationMins === 10_080);
     const logWeek = logged.find((entry) => entry.windowDurationMins === 10_080);
-    const windows = nativeWeek?.resetsAt && logWeek?.resetsAt && nativeWeek.resetsAt !== logWeek.resetsAt
+    const windows = nativeWeek?.resetsAt && logWeek?.resetsAt && !codexPlusUsageSameReset(nativeWeek.resetsAt, logWeek.resetsAt)
       ? native
       : [...native, ...logged];
     return [300, 10_080].map((duration) => {
       const window = windows.find((entry) => entry.windowDurationMins === duration);
       if (!window) return null;
       return {
-        remaining: Math.round(codexPlusUsageClamp(100 - window.usedPercent, 0, 100)),
+        remaining: codexPlusUsageClamp(100 - window.usedPercent, 0, 100),
         resetsAt: window.resetsAt,
       };
     });
@@ -3306,18 +3530,17 @@ SOFTWARE.
         if (item.hidden) return null;
         if (!window && quota.some(Boolean)) {
           value.textContent = text.quotaMissing;
-          item.title = text.quotaMissingTitle(label);
-          return item.title;
+          return text.quotaMissingTitle(label);
         }
-        const percent = window ? `${window.remaining}%` : text.unavailable;
+        const percent = window ? `${Math.round(window.remaining)}%` : text.unavailable;
         const remaining = text.quotaRemaining(label, percent);
         const reset = new Date((window?.resetsAt ?? NaN) * 1000);
         value.textContent = percent;
-        item.title = Number.isFinite(reset.getTime())
+        return Number.isFinite(reset.getTime())
           ? `${remaining} · ${text.quotaReset(reset.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }))}`
           : remaining;
-        return remaining;
       }).filter(Boolean);
+      parts.quotaGroup?.setAttribute("aria-label", [text.forecast.title, ...remainingLabels].join(", "));
       node.setAttribute("aria-label", `${text.aria}：${text.speed(speed)}，${text.labels.hitRate} ${hitRate}，${consumption.label} ${consumptionText}，${remainingLabels.join("，")}`);
       codexPlusUsageUpdatePopover(snapshot);
     }
@@ -3336,6 +3559,7 @@ SOFTWARE.
       codexPlusUsageState.threadId = "";
       return null;
     }
+    codexPlusUsageSyncTheme(card);
     const threadChanged = codexPlusUsageState.threadId !== threadId;
     const changed = threadChanged
       || !codexPlusUsageState.node?.isConnected
@@ -3380,6 +3604,7 @@ SOFTWARE.
       });
       if (relevant) codexPlusUsageSchedule(0);
     });
+    codexPlusUsageState.observer.observe(document.documentElement, { attributeFilter: ["data-theme"] });
     codexPlusUsageState.observer.observe(document.body, {
       subtree: true,
       childList: true,
@@ -3408,6 +3633,10 @@ SOFTWARE.
     const turn = placement ? codexPlusUsageState.turns.get(placement.threadId) : null;
     codexPlusUsageRender(codexPlusUsageTurnSnapshot(turn, Date.now()));
     if (placement && !document.hidden) void codexPlusUsageRefreshQuota();
+    const { popover, forecast, popoverParts } = codexPlusUsageState;
+    if (popover && !popover.hidden && !document.hidden && popover.dataset.view === "quota" && Date.now() >= forecast?.refreshAt) {
+      codexPlusUsageUpdateForecast(popoverParts);
+    }
     if (placement?.threadId) {
       if (placement.threadChanged && !codexPlusUsageState.turns.has(placement.threadId)) {
         void codexPlusUsageLoadHistory();
@@ -3463,7 +3692,7 @@ SOFTWARE.
   codexPlusUsageState.pointerDownHandler = (event) => {
     const popover = codexPlusUsageState.popover;
     if (!popover || popover.hidden) return;
-    if (popover.contains(event.target) || codexPlusUsageState.parts?.speed?.item?.contains(event.target)) return;
+    if (popover.contains(event.target) || codexPlusUsageState.node?.contains(event.target)) return;
     codexPlusUsageHidePopover();
   };
   document.addEventListener("pointermove", codexPlusUsageState.pointerMoveHandler, true);

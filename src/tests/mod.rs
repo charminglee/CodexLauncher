@@ -1,3 +1,6 @@
+#[path = "usage.rs"]
+mod usage_tests;
+
 use std::io::{BufRead, BufReader, Write};
 
 use super::*;
