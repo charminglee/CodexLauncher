@@ -211,7 +211,7 @@ SOFTWARE.
     return {
       speed: (value) => `${value} tok/s`,
       aria: "Throughput status line",
-      quotaLabels: ["5h", "Week"],
+      quotaLabels: ["5h", "7D"],
       quotaMissing: "N/A",
       quotaMissingTitle: (label) => `Codex did not report the ${label.toLowerCase()} limit`,
       quotaRemaining: (label, value) => `${label} remaining ${value}`,
