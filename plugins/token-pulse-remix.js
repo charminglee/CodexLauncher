@@ -43,14 +43,13 @@ SOFTWARE.
   const codexPlusUsageStatusLineId = "codex-plus-throughput-statusline";
   const codexPlusUsagePopoverId = "codex-plus-throughput-popover";
   const codexPlusUsageStyleId = "codex-plus-throughput-statusline-style";
-  const codexPlusUsageVersion = 55;
+  const codexPlusUsageVersion = 58;
   const codexPlusUsageActiveTickMs = 1000;
   const codexPlusUsageIdleTickMs = 4000;
   const codexPlusUsageStaleTickMs = 15_000;
   const codexPlusUsageLiveContextRefreshMs = 2000;
   const codexPlusUsageMaxTurns = 32;
   const codexPlusUsageMaxLiveSamples = 512;
-  const codexPlusUsageMaxChartBars = 200;
   const codexPlusUsagePopoverHideMs = 120;
   // 模型真实峰值约 400 tok/s，仪表盘满偏刻度按此对齐。
   const codexPlusUsageSpeedPeak = 400;
@@ -92,7 +91,6 @@ SOFTWARE.
     hideTimer: 0,
     toolExpanded: false,
     tokenExpanded: false,
-    hostTheme: null,
     theme: null,
     range: "task",
     customStart: "",
@@ -151,7 +149,7 @@ SOFTWARE.
           offline: "暂时无法读取 Codex 本地用量",
         },
         labels: {
-          title: "最近实测请求速度",
+          title: "请求速度",
           tool: "工具执行",
           toolKinds: {
             memory: "记忆库",
@@ -195,15 +193,11 @@ SOFTWARE.
           running: "实时统计",
           completed: "本轮已完成",
           waiting: "等待本次模型调用数据",
-          themeDark: "切换到亮色主题",
-          themeLight: "切换到暗色主题",
-          turnCalls: "本轮调用：",
-          totalCalls: "总次数",
-          averageSpeed: "平均速度",
+          turnCalls: "本轮调用",
+          turns: "对话轮数",
+          totalCalls: "总调用次数",
+          averageSpeed: "本轮平均",
         },
-        calls: (value) => value + "次",
-        rounds: (value) => value + "轮",
-        chartTokens: (tokens) => tokens / 10_000 + "万",
         seconds: "秒",
         minutes: "分",
         unavailable: "--",
@@ -219,13 +213,13 @@ SOFTWARE.
       quotaReset: (time) => `Resets ${time}`,
       forecast: {
         title: "Quota forecast", windows: ["5 hours", "7 days"],
-        spent: "7D used", unknown: "Unknown model",
+        spent: "Usage", unknown: "Unknown model",
         left: "Left", total: "Total", previous: "Prior", low: "Early",
         missing: "No quota reported by Codex", waiting: "Waiting for more usage", unmatched: "No matching local quota records",
         offline: "Local Codex usage unavailable",
       },
       labels: {
-        title: "Last measured request speed",
+        title: "Request speed",
         tool: "Tools",
         toolKinds: {
           memory: "Memory",
@@ -249,7 +243,7 @@ SOFTWARE.
         output: "Output",
         cacheRead: "Cache read",
         hitRate: "Cache hit",
-        task: "Turn usage",
+        task: "Task usage",
         today: "Today",
         yesterday: "Yesterday",
         week: "Last 7 days",
@@ -264,20 +258,16 @@ SOFTWARE.
         toolEmpty: "No tool details",
         loading: "Loading",
         contextWindow: "Context window",
-        context: "context",
+        context: "Context",
         samples: "Model calls",
         running: "Live",
         completed: "Turn completed",
         waiting: "Waiting for model-call data",
-        themeDark: "Switch to light theme",
-        themeLight: "Switch to dark theme",
-        turnCalls: "Calls this turn: ",
+        turnCalls: "Calls this turn",
+        turns: "Turns",
         totalCalls: "Total calls",
-        averageSpeed: "avg speed",
+        averageSpeed: "Turn average",
       },
-      calls: (value) => value + (value === 1 ? " call" : " calls"),
-      rounds: (value) => value + (value === 1 ? " turn" : " turns"),
-      chartTokens: (tokens) => tokens / 1_000 + "k",
       seconds: "s",
       minutes: "min",
       unavailable: "--",
@@ -289,24 +279,9 @@ SOFTWARE.
     const host = theme === "light" || theme === "dark"
       ? theme
       : window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-    // 手动切换只覆盖本次显示偏好，Codex 切换主题后恢复跟随。
-    if (host === codexPlusUsageState.hostTheme) return;
-    codexPlusUsageState.hostTheme = host;
-    codexPlusUsageApplyTheme(host);
-  }
-
-  function codexPlusUsageApplyTheme(next) {
-    codexPlusUsageState.theme = next;
-    const popover = codexPlusUsageState.popover;
-    if (popover) popover.dataset.theme = next;
-    const toggle = codexPlusUsageState.popoverParts?.themeToggle;
-    if (!toggle) return;
-    const light = next === "light";
-    const labels = codexPlusUsageText().labels;
-    const label = light ? labels.themeLight : labels.themeDark;
-    toggle.setAttribute("aria-checked", String(light));
-    toggle.setAttribute("aria-label", label);
-    toggle.title = label;
+    if (host === codexPlusUsageState.theme) return;
+    codexPlusUsageState.theme = host;
+    if (codexPlusUsageState.popover) codexPlusUsageState.popover.dataset.theme = host;
   }
 
   function codexPlusUsageInstallStyle() {
@@ -336,166 +311,48 @@ SOFTWARE.
       #${codexPlusUsageStatusLineId} .codex-plus-usage-quota::before{content:"";height:12px;margin-inline-start:-7px;border-inline-start:1px solid color-mix(in srgb,currentColor 23%,transparent)}
       #${codexPlusUsageStatusLineId} .codex-plus-usage-quota b{font-weight:550}
       #${codexPlusUsageStatusLineId} .codex-plus-usage-quota [data-quota-label]{opacity:.78}
-      #codex-plus-throughput-popover{position:fixed;z-index:2147483400;box-sizing:border-box;width:min(280px,calc(100vw - 24px));max-height:min(76vh,560px);overflow:auto;padding:12px 10px 10px;border:1px solid #28243a;border-radius:4px;background:#181524;color:#e2e8f0;box-shadow:0 14px 38px rgba(0,0,0,.32);font:12px/1.45 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;font-variant-numeric:tabular-nums;pointer-events:auto;scrollbar-width:thin;color-scheme:dark;transition:background-color .15s ease,border-color .15s ease,color .15s ease}
+      #codex-plus-throughput-popover{position:fixed;z-index:2147483400;box-sizing:border-box;width:min(300px,calc(100vw - 24px));max-height:min(76vh,560px);overflow:auto;padding:12px 14px;border:1px solid #28243a;border-radius:10px;background:#181524;color:#e2e8f0;box-shadow:0 14px 38px rgba(0,0,0,.32);font:12px/1.45 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;font-variant-numeric:tabular-nums;pointer-events:auto;scrollbar-width:thin;color-scheme:dark;transition:background-color .15s ease,border-color .15s ease,color .15s ease}
       #codex-plus-throughput-popover[hidden]{display:none}
-      #codex-plus-throughput-popover[data-view="quota"]{width:min(300px,calc(100vw - 24px));padding:12px 14px;border-radius:10px}
       #codex-plus-throughput-popover[data-view="quota"]>:not(.codex-plus-forecast),
       #codex-plus-throughput-popover:not([data-view="quota"])>.codex-plus-forecast{display:none}
-      .codex-plus-forecast{--healthy:#45dab3;--warn:#fbbf24;--low:#fb818c;--muted:#b8b4ca}
-      [data-theme="light"]>.codex-plus-forecast{--healthy:#04785e;--warn:#a35b00;--low:#c42b3b;--muted:#596579}
-      .codex-plus-forecast header{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:2px 6px;font-size:13px;font-weight:650}
-      .codex-plus-forecast small{color:var(--muted);font-size:11px;font-weight:450}
-      .codex-plus-forecast section{--accent:var(--healthy);padding-top:10px}
-      .codex-plus-forecast section+section,.codex-plus-forecast .quota-spent{margin-top:10px;border-top:1px solid color-mix(in srgb,currentColor 12%,transparent)}
+      #codex-plus-throughput-popover[data-theme="light"]{border-color:#d5dbe6;background:#f7f8fb;color:#1f2937;box-shadow:0 14px 38px rgba(15,23,42,.16);color-scheme:light}
+      .codex-plus-panel{--healthy:#45dab3;--warn:#fbbf24;--low:#fb818c;--muted:#b8b4ca}
+      [data-theme="light"]>.codex-plus-panel{--healthy:#04785e;--warn:#a35b00;--low:#c42b3b;--muted:#596579}
+      .codex-plus-panel header{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:2px 6px;font-size:13px;font-weight:650}
+      .codex-plus-panel small{color:var(--muted);font-size:11px;font-weight:450}
+      .codex-plus-panel section{--accent:var(--healthy);padding-top:10px}
+      .codex-plus-panel section+section,.codex-plus-forecast .quota-spent{margin-top:10px;border-top:1px solid color-mix(in srgb,currentColor 12%,transparent)}
       .codex-plus-forecast .quota-spent{padding-top:8px}
       .codex-plus-forecast .quota-spent .quota-line span:first-child{overflow-wrap:anywhere}
-      .codex-plus-forecast section[data-level="warn"]{--accent:var(--warn)}
-      .codex-plus-forecast section[data-level="low"]{--accent:var(--low)}
-      .codex-plus-forecast strong{color:var(--accent);font-size:14px}
-      .codex-plus-forecast header small{margin-left:auto}
-      .codex-plus-forecast .quota-track{overflow:hidden;height:4px;border-radius:2px;background:color-mix(in srgb,currentColor 13%,transparent);margin:5px 0 6px}
-      .codex-plus-forecast .quota-track span{display:block;height:100%;background:var(--accent);border-radius:inherit}
+      .codex-plus-panel section[data-level="warn"]{--accent:var(--warn)}
+      .codex-plus-panel section[data-level="low"]{--accent:var(--low)}
+      .codex-plus-panel strong{color:var(--accent);font-size:14px}
+      .codex-plus-panel header small{margin-left:auto}
+      .codex-plus-panel .usage-track{overflow:hidden;height:4px;border-radius:2px;background:color-mix(in srgb,currentColor 13%,transparent);margin:5px 0 6px}
+      .codex-plus-panel .usage-track span{display:block;height:100%;background:var(--accent);border-radius:inherit}
       .codex-plus-forecast .quota-line{display:grid;grid-template-columns:1fr auto auto;align-items:baseline;gap:3px 10px;font-size:13px;font-weight:600}
       .codex-plus-forecast .quota-line+.quota-line{font-size:12px;font-weight:450;color:var(--muted)}
       .codex-plus-forecast .quota-line span:last-child{min-width:68px;text-align:right}
       .codex-plus-forecast .quota-line small{display:inline-block;margin-left:6px;white-space:nowrap}
-      .codex-plus-throughput-popover-head{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:10px;min-height:20px;margin-bottom:8px;line-height:normal}
-      .codex-plus-throughput-popover-head-left{display:flex;align-items:center;min-width:0;gap:6px}
-      .codex-plus-throughput-popover-head-right{display:flex;align-items:baseline;justify-content:flex-start;gap:4px;min-width:0;overflow:hidden;text-align:left;white-space:nowrap}
-      .codex-plus-throughput-popover-title{font-size:13px;font-weight:700;color:#f1f5f9}
-      .codex-plus-throughput-popover-value{font-size:15px;font-weight:800;color:#fff;white-space:nowrap}
-      .codex-plus-throughput-average-separator{color:#6f668d;font-size:12px;font-weight:700}
-      .codex-plus-throughput-average-label{color:#8c84a8;font-size:10.5px;font-weight:500}
-      .codex-plus-throughput-average-value{color:#fff;font-size:12px;font-weight:700;font-variant-numeric:tabular-nums}
-      .codex-plus-throughput-theme-toggle{display:inline-flex;flex:0 0 auto;align-items:center;justify-content:center;width:34px;height:18px;padding:0;border:0;border-radius:9px;background:transparent;color:inherit;cursor:pointer;outline:none}
-      .codex-plus-throughput-theme-toggle:focus-visible{outline:2px solid #60a5fa;outline-offset:2px}
-      .codex-plus-throughput-theme-track{position:relative;display:flex;box-sizing:border-box;align-items:center;justify-content:space-between;width:34px;height:18px;padding:0 4px;border:1px solid #3c3557;border-radius:9px;background:#211c33;color:#8f86b1;transition:background-color .15s ease,border-color .15s ease}
-      .codex-plus-throughput-theme-icon{position:relative;z-index:1;display:flex;width:9px;height:9px}
-      .codex-plus-throughput-theme-icon svg{display:block;width:9px;height:9px;stroke:currentColor;stroke-width:2.4;fill:none;stroke-linecap:round;stroke-linejoin:round}
-      .codex-plus-throughput-theme-thumb{position:absolute;z-index:0;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:#38bdf8;box-shadow:0 0 5px rgba(56,189,248,.55);transition:transform .18s ease,background-color .15s ease}
-      #codex-plus-throughput-popover[data-theme="dark"] .codex-plus-throughput-theme-moon{color:#e0f2fe}
-      #codex-plus-throughput-popover[data-theme="dark"] .codex-plus-throughput-theme-thumb{transform:translateX(16px)}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-theme-sun{color:#1d4ed8}
-      .codex-plus-throughput-context{display:flex;align-items:center;gap:7px;margin:8px 0 10px}
-      .codex-plus-throughput-context-track{flex:1;height:6px;overflow:hidden;border-radius:2px;background:#2a263c}
-      .codex-plus-throughput-context-fill{display:block;width:0;height:100%;border-radius:inherit;background:linear-gradient(90deg,#2563eb,#3b82f6,#818cf8);transition:width .18s ease}
-      .codex-plus-throughput-context-value{min-width:68px;color:#60a5fa;font-size:10.5px;font-weight:700;line-height:normal;text-align:right;white-space:nowrap}
-      .codex-plus-throughput-popover-rows{display:grid;gap:0}
-      .codex-plus-throughput-popover-row{display:grid;grid-template-columns:5px minmax(0,1fr) auto;align-items:center;gap:6px;box-sizing:border-box;width:100%;min-height:23px;padding:3.5px 2px;line-height:normal}
-      .codex-plus-throughput-popover-row[data-interactive="true"]{margin:0;border:0;border-radius:2px;background:transparent;color:inherit;font:inherit;line-height:normal;text-align:left;cursor:pointer}
-      .codex-plus-throughput-popover-row[data-interactive="true"]:hover{background:color-mix(in srgb,currentColor 7%,transparent)}
-      .codex-plus-throughput-popover-row[data-interactive="true"]:focus-visible{outline:2px solid color-mix(in srgb,currentColor 28%,transparent);outline-offset:0}
-      .codex-plus-throughput-popover-row[data-interactive="true"]:disabled{cursor:default;opacity:.72}
-      .codex-plus-throughput-popover-row[data-interactive="true"]:disabled:hover{background:transparent}
-      .codex-plus-throughput-popover-dot{width:5px;height:5px;border-radius:50%;background:#38bdf8;box-shadow:0 0 5px rgba(56,189,248,.85)}
-      .codex-plus-throughput-popover-row[data-row="tool"] .codex-plus-throughput-popover-dot{background:#38bdf8}
-      .codex-plus-throughput-popover-label{min-width:0;color:#cbd5e1;font-size:12px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-      .codex-plus-throughput-popover-number-group{display:inline-flex;align-items:center;gap:7px;white-space:nowrap}
-      .codex-plus-throughput-popover-number{color:#fff;font-size:12px;font-weight:700;white-space:nowrap}
-      .codex-plus-throughput-popover-arrow{width:7px;height:7px;margin-top:-2px;border-right:1.6px solid currentColor;border-bottom:1.6px solid currentColor;transform:rotate(45deg);transition:transform .2s ease;opacity:.72}
-      .codex-plus-throughput-popover-row[aria-expanded="true"] .codex-plus-throughput-popover-arrow{margin-top:3px;transform:rotate(225deg)}
-      .codex-plus-throughput-popover-rule{height:1px;margin:5px 0;background:#262137}
-      .codex-plus-throughput-popover-panel{display:block;box-sizing:border-box;margin:2px 0 4px;padding:5px 6px;border:1px solid #28233d;border-radius:3px;background:#141120;font-size:10.5px;line-height:normal}
-      .codex-plus-throughput-popover-panel[hidden]{display:none}
-      .codex-plus-throughput-tool-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;padding:2.5px 0;border-bottom:1px dashed rgba(255,255,255,.05);color:#94a3b8;font-size:10.5px;line-height:normal}
-      .codex-plus-throughput-tool-row:last-child{border-bottom:0}
-      .codex-plus-throughput-tool-row span{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-      .codex-plus-throughput-tool-row span:last-child{color:#cbd5e1;font-weight:600}
-      .codex-plus-throughput-presets{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:3px;margin-bottom:4px;padding:0;border-radius:0;background:transparent}
-      .codex-plus-throughput-preset{min-width:0;height:auto;padding:2.5px 0;border:1px solid #312b4d;border-radius:2px;background:#1f1a32;color:#cbd5e1;font:inherit;font-size:9.5px;line-height:normal;text-align:center;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-      .codex-plus-throughput-preset:hover{background:#27203d}
-      .codex-plus-throughput-preset[aria-pressed="true"]{border-color:#60a5fa;background:#3b82f6;color:#fff;font-weight:700}
-      .codex-plus-throughput-preset:focus-visible{outline:2px solid color-mix(in srgb,currentColor 28%,transparent);outline-offset:0}
-      .codex-plus-throughput-custom{display:grid;gap:3px;margin-top:0}
-      .codex-plus-throughput-time{display:grid;grid-template-columns:minmax(0,1fr) 130px;align-items:center;gap:5px;min-height:19px;color:#94a3b8;font-size:9.5px;line-height:normal}
-      .codex-plus-throughput-time input{box-sizing:border-box;width:130px;min-width:0;min-height:19px;padding:1.5px 3px;border:1px solid #332d50;border-radius:2px;background:#191528;color:#f1f5f9;font:inherit;font-size:9px;line-height:normal;color-scheme:dark light;outline:none}
-      .codex-plus-throughput-time input:focus{outline:2px solid color-mix(in srgb,currentColor 28%,transparent);outline-offset:0}
-      .codex-plus-throughput-analytics{box-sizing:border-box;margin-top:6px;padding-top:6px;border-top:1px solid #28233d}
-      .codex-plus-throughput-turn-status{display:flex;align-items:center;justify-content:flex-start;gap:10px;width:100%;padding:0 1px 4px;color:#e2e8f0;font-size:11.4px;line-height:1}
-      .codex-plus-throughput-turn-left,.codex-plus-throughput-turn-right{display:flex;align-items:baseline;gap:2px}
-      .codex-plus-throughput-turn-label{color:#8c84a8;font-weight:500}
-      .codex-plus-throughput-turn-call{color:#38bdf8;font-weight:700;font-variant-numeric:tabular-nums}
-      .codex-plus-throughput-turn-slash{color:#554e70;margin:0 1px;font-weight:700}
-      .codex-plus-throughput-turn-round{color:#cbd5e1;font-weight:700;font-variant-numeric:tabular-nums}
-      .codex-plus-throughput-turn-total{color:#fff;font-weight:700;font-variant-numeric:tabular-nums}
-      .codex-plus-throughput-top{display:flex;flex-wrap:wrap;gap:4px;align-items:baseline;justify-content:space-between;box-sizing:border-box;width:100%;padding:0 1px 7px;font-size:11.04px;line-height:1;white-space:nowrap}
-      .codex-plus-throughput-top-segment{display:flex;align-items:baseline;gap:1.5px;font-variant-numeric:tabular-nums}
-      .codex-plus-throughput-top-label{font-weight:700}
-      .codex-plus-throughput-top-segment:nth-child(1) .codex-plus-throughput-top-label{color:#fbbf24}
-      .codex-plus-throughput-top-segment:nth-child(2) .codex-plus-throughput-top-label{color:#94a3b8}
-      .codex-plus-throughput-top-segment:nth-child(3) .codex-plus-throughput-top-label{color:#f59e0b}
-      .codex-plus-throughput-top-value{color:#fff;font-weight:700}
-      .codex-plus-throughput-top-value[data-field="top1Tokens"]{color:#fde68a}
-      .codex-plus-throughput-top-value[data-field="top2Tokens"]{color:#cbd5e1}
-      .codex-plus-throughput-top-value[data-field="top3Tokens"]{color:#fca5a5}
-      .codex-plus-throughput-chart{display:flex;width:100%;height:78px;position:relative}
-      .codex-plus-throughput-axis-y{width:22px;display:flex;flex-direction:column;justify-content:space-between;align-items:flex-start;padding-bottom:11px;color:#b8b2cf;font-size:8.5px;font-weight:700;line-height:normal;font-variant-numeric:tabular-nums;white-space:nowrap;user-select:none}
-      .codex-plus-throughput-chart-main{flex:1;min-width:0;height:100%;overflow-x:auto;overflow-y:hidden;scrollbar-width:thin;scrollbar-color:#3b3554 transparent}
-      .codex-plus-throughput-chart-main::-webkit-scrollbar{height:3px}
-      .codex-plus-throughput-chart-main::-webkit-scrollbar-thumb{border-radius:2px;background:#3b3554}
-      .codex-plus-throughput-chart-main::-webkit-scrollbar-track{background:transparent}
-      .codex-plus-throughput-chart-track{display:flex;flex-direction:column;box-sizing:border-box;min-width:100%;height:100%}
-      .codex-plus-throughput-bars{display:grid;flex:1;grid-template-columns:repeat(var(--chart-count,20),minmax(0,1fr));min-height:0;align-items:end;gap:1.5px;padding:0;position:relative;background:repeating-linear-gradient(0deg,transparent,transparent 16px,rgba(255,255,255,.02) 16px,rgba(255,255,255,.02) 17px)}
-      .codex-plus-throughput-bar-col{display:flex;min-width:0;height:100%;flex-direction:column;justify-content:flex-end;align-items:center;position:relative;cursor:pointer}
-      .codex-plus-throughput-bar{width:100%;border-radius:1px 1px 0 0;background:linear-gradient(180deg,#38bdf8,#2563eb);transition:filter .12s ease}
-      .codex-plus-throughput-bar-col:hover .codex-plus-throughput-bar{filter:brightness(1.35)}
-      .codex-plus-throughput-bar-col.is-top1 .codex-plus-throughput-bar{background:linear-gradient(180deg,#f59e0b,#d97706)}
-      .codex-plus-throughput-bar-col.is-top2 .codex-plus-throughput-bar{background:linear-gradient(180deg,#94a3b8,#64748b)}
-      .codex-plus-throughput-bar-col.is-top3 .codex-plus-throughput-bar{background:linear-gradient(180deg,#d97706,#b45309)}
-      .codex-plus-throughput-bar-col.is-current .codex-plus-throughput-bar{background:linear-gradient(180deg,#a855f7,#6366f1)}
-      .codex-plus-throughput-bar-tooltip{position:absolute;bottom:calc(100% + 2px);left:50%;transform:translateX(-50%);z-index:20;padding:1.5px 3px;border:1px solid #3d345c;border-radius:2px;background:#090710;color:#38bdf8;font-size:7.5px;font-weight:700;white-space:nowrap;pointer-events:none;opacity:0;visibility:hidden}
-      .codex-plus-throughput-bar-col:hover .codex-plus-throughput-bar-tooltip{opacity:1;visibility:visible}
-      .codex-plus-throughput-bar-col:nth-child(-n+4) .codex-plus-throughput-bar-tooltip{left:0;transform:none}
-      .codex-plus-throughput-bar-col:nth-last-child(-n+4) .codex-plus-throughput-bar-tooltip{left:auto;right:0;transform:none}
-      .codex-plus-throughput-bar-col[data-empty="true"]{cursor:default}
-      .codex-plus-throughput-bar-col[data-empty="true"] .codex-plus-throughput-bar-tooltip{display:none}
-      .codex-plus-throughput-axis-x{display:grid;grid-template-columns:repeat(var(--chart-count,20),minmax(0,1fr));gap:1.5px;height:11px;align-items:center;padding:0}
-      .codex-plus-throughput-x-index{min-width:0;text-align:center;color:#b8b2cf;font-size:8.5px;font-weight:700;font-variant-numeric:tabular-nums}
-      .codex-plus-throughput-x-index.current{color:#c084fc;font-weight:700}
-      .codex-plus-throughput-popover-footer{display:flex;align-items:center;justify-content:space-between;gap:14px;color:var(--color-token-text-tertiary,rgba(200,200,210,.62));font-size:11px}
-      #codex-plus-throughput-popover[data-theme="light"]{border-color:#d5dbe6;background:#f7f8fb;color:#1f2937;box-shadow:0 14px 38px rgba(15,23,42,.16);color-scheme:light}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-popover-title{color:#111827}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-popover-value{color:#0f172a}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-average-separator{color:#94a3b8}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-average-label{color:#64748b}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-average-value{color:#0f172a}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-theme-track{border-color:#bfc9d8;background:#e7edf5}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-theme-icon{color:#64748b}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-theme-thumb{background:#2563eb;box-shadow:0 1px 4px rgba(37,99,235,.32)}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-context-track{background:#dfe5ee}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-context-value{color:#2563eb}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-popover-row[data-interactive="true"]:hover{background:rgba(37,99,235,.06)}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-popover-dot{background:#2563eb;box-shadow:none}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-popover-label{color:#475569}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-popover-number{color:#111827}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-popover-rule{background:#e1e6ee}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-popover-panel{border-color:#dbe1ea;background:#fff}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-tool-row{border-bottom-color:rgba(15,23,42,.07);color:#64748b}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-tool-row span:last-child{color:#334155}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-preset{border-color:#cbd5e1;background:#fff;color:#334155}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-preset:hover{background:#eef4fb}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-preset[aria-pressed="true"]{border-color:#2563eb;background:#e8f0fe;color:#1d4ed8}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-time{color:#64748b}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-time input{border-color:#cbd5e1;background:#fff;color:#111827;color-scheme:light}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-analytics{border-top-color:#dfe5ee}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-turn-status{color:#334155}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-turn-label{color:#64748b}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-turn-call{color:#2563eb}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-turn-slash{color:#94a3b8}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-turn-round{color:#334155}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-turn-total{color:#0f172a}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-top-segment:nth-child(1) .codex-plus-throughput-top-label{color:#b45309}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-top-segment:nth-child(2) .codex-plus-throughput-top-label{color:#64748b}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-top-segment:nth-child(3) .codex-plus-throughput-top-label{color:#c2410c}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-top-value{color:#0f172a}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-top-value[data-field="top1Tokens"]{color:#b45309}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-top-value[data-field="top2Tokens"]{color:#475569}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-top-value[data-field="top3Tokens"]{color:#b91c1c}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-axis-y,
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-x-index{color:#475569}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-x-index.current{color:#7c3aed}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-bars{background:repeating-linear-gradient(0deg,transparent,transparent 16px,rgba(15,23,42,.055) 16px,rgba(15,23,42,.055) 17px)}
-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-bar-tooltip{border-color:#cbd5e1;background:#fff;color:#0369a1;box-shadow:0 2px 8px rgba(15,23,42,.12)}
+      .codex-plus-speed>section:first-child{padding-top:0}
+      .codex-plus-speed [data-role="context-section"]+section{margin-top:0;border:0;padding-top:0}
+      .codex-plus-speed .speed-line{display:flex;align-items:baseline;justify-content:space-between;gap:8px;font-size:12px;font-weight:450;color:var(--muted)}
+      .codex-plus-speed .speed-line:first-child{font-size:13px;font-weight:600;color:inherit}
+      .codex-plus-speed button{border:0;background:transparent;padding:0;font:inherit;color:inherit;cursor:pointer}
+      .codex-plus-speed button:focus-visible,.codex-plus-speed input:focus-visible{outline:2px solid var(--healthy);outline-offset:2px}
+      .codex-plus-speed button.speed-line{width:100%;line-height:inherit;border-radius:4px;text-align:left}
+      .codex-plus-speed button.speed-line:enabled:hover,.codex-plus-throughput-preset:hover{background:color-mix(in srgb,currentColor 7%,transparent)}
+      .codex-plus-speed button.speed-line:disabled{cursor:default}
+      .codex-plus-speed button.speed-line:enabled span:first-child::after{content:"";display:inline-block;width:5px;height:5px;margin:0 0 3px 7px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(45deg)}
+      .codex-plus-speed button.speed-line[aria-expanded="true"] span:first-child::after{transform:translateY(2px) rotate(225deg)}
+      .codex-plus-throughput-popover-panel{margin:6px 0;padding:7px;border-radius:6px;background:color-mix(in srgb,currentColor 5%,transparent);font-size:11px}
+      .codex-plus-throughput-tool-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;color:var(--muted)}
+      .codex-plus-throughput-tool-row span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+      .codex-plus-throughput-presets{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:2px}
+      .codex-plus-speed .codex-plus-throughput-preset{padding:3px 0;border-radius:4px;font-size:10px}
+      .codex-plus-speed .codex-plus-throughput-preset[aria-pressed="true"]{background:color-mix(in srgb,var(--healthy) 14%,transparent);color:var(--healthy);font-weight:650}
+      .codex-plus-throughput-time{display:flex;align-items:center;justify-content:space-between;gap:4px;margin-top:5px;color:var(--muted)}
+      .codex-plus-throughput-time input{box-sizing:border-box;width:166px;min-width:0;padding:2px 4px;border:1px solid color-mix(in srgb,currentColor 15%,transparent);border-radius:4px;background:transparent;font:inherit;color:inherit}
     `;
     document.head?.appendChild(style);
   }
@@ -795,7 +652,6 @@ SOFTWARE.
       cachedInputTokens: 0,
       totalTokens: 0,
       usageSamples: 0,
-      lastCallTokens: null,
       totalOutputSeen: Number.isFinite(totalOutputSeen) ? totalOutputSeen : null,
       totalInputSeen: Number.isFinite(totalUsageSeen?.input) ? totalUsageSeen.input : null,
       totalCachedInputSeen: Number.isFinite(totalUsageSeen?.cached) ? totalUsageSeen.cached : null,
@@ -814,7 +670,6 @@ SOFTWARE.
       lastHistorySample: null,
       skipMatchingUsage: false,
       appliedTotals: new Set(),
-      callSamples: [],
       toolIntervals: [],
       toolDetails: [],
       activeTools: new Map(),
@@ -852,32 +707,6 @@ SOFTWARE.
       codexPlusUsageRecordTool(turn, id, tool, tool?.startedAt, at);
     }
     turn.activeTools.clear();
-  }
-
-  function codexPlusUsageCallSample(turn, previous, deltas, at, current) {
-    const value = (key) => {
-      const lastCall = Number(previous?.[key]);
-      if (Number.isFinite(lastCall) && lastCall > 0) return lastCall;
-      return Math.max(0, Number(deltas?.[key]) || 0);
-    };
-    const sample = {
-      turnId: String(turn?.turnId || ""),
-      observedAt: Number.isFinite(at) ? at : Date.now(),
-      input: value("input"),
-      cached: value("cached"),
-      output: value("output"),
-      total: value("total"),
-      contextTokens: Number(current?.total) > 0 ? current.total : Number(previous?.total) || 0,
-    };
-    return sample.total > 0 ? sample : null;
-  }
-
-  function codexPlusUsageRememberCallSample(turn, sample) {
-    if (!turn || !sample) return;
-    turn.callSamples.push(sample);
-    if (turn.callSamples.length > codexPlusUsageMaxLiveSamples) {
-      turn.callSamples.splice(0, turn.callSamples.length - codexPlusUsageMaxLiveSamples);
-    }
   }
 
   function codexPlusUsageRecordTool(turn, id, kind, startedAt, endedAt, durationMs = null) {
@@ -1039,7 +868,6 @@ SOFTWARE.
       let changed = false;
       const previousOutput = turn.totalOutputSeen;
       let outputDelta = 0;
-      const deltas = { input: 0, cached: 0, output: 0, total: 0 };
       for (const [field, seenField, current, lastValue] of samples) {
         if (current == null) continue;
         if (turn[seenField] == null || current < turn[seenField]) {
@@ -1048,7 +876,6 @@ SOFTWARE.
         const delta = Math.max(0, current - turn[seenField]);
         if (delta > 0) {
           turn[field] += delta;
-          deltas[field] += delta;
           if (field === "outputTokens") outputDelta = delta;
           changed = true;
         }
@@ -1061,12 +888,6 @@ SOFTWARE.
       if (changed) {
         touchEvent();
         turn.usageSamples += 1;
-        codexPlusUsageRememberCallSample(
-          turn,
-          codexPlusUsageCallSample(turn, previous, deltas, at, current),
-        );
-        const lastCallTokens = previous.total > 0 ? previous.total : outputDelta;
-        if (lastCallTokens > 0) turn.lastCallTokens = lastCallTokens;
         // 只有累计用量时，首条通知只能建立基准。
         const hasBaseline = previousOutput != null && current.output >= previousOutput;
         turn.pendingOutput = usage.last ? previous.output : (hasBaseline ? outputDelta : 0);
@@ -1252,8 +1073,6 @@ SOFTWARE.
       startedAt: turn.startedAt,
       endedAt: end,
       outputTokens: turn.outputTokens,
-      lastCallTokens: turn.lastCallTokens,
-      callSamples: turn.callSamples.slice(-codexPlusUsageMaxLiveSamples),
       contextPercent: context.percent,
       contextWindow: context.window,
       toolDetails,
@@ -1300,31 +1119,6 @@ SOFTWARE.
     return samples.sort((left, right) => left.observedAt - right.observedAt);
   }
 
-  function codexPlusUsageMergeHistorySamples(...collections) {
-    const samples = [];
-    const seen = new Set();
-    for (const collection of collections) {
-      for (const sample of Array.isArray(collection) ? collection : []) {
-        const turnId = String(sample?.turnId || "");
-        const cumulative = codexPlusUsageNumber(sample?.cumulative ?? sample?.contextUsed);
-        const key = cumulative != null
-          ? [turnId, cumulative, sample.input, sample.cached, sample.output, sample.total].join("|")
-          : [
-            turnId,
-            Number.isFinite(sample?.observedAt) ? sample.observedAt : "",
-            sample?.input,
-            sample?.cached,
-            sample?.output,
-            sample?.total,
-          ].join("|");
-        if (seen.has(key)) continue;
-        seen.add(key);
-        samples.push(sample);
-      }
-    }
-    return samples.sort((left, right) => left.observedAt - right.observedAt);
-  }
-
   function codexPlusUsageSeedHistoryTurn(threadId) {
     const samples = codexPlusUsageState.historySamples;
     if (!threadId || !samples.length) return;
@@ -1355,7 +1149,6 @@ SOFTWARE.
     turn.lastHistorySample = { ...attempts[attempts.length - 1] };
     turn.skipMatchingUsage = true;
     const latest = attempts[attempts.length - 1];
-    if (latest.total > 0) turn.lastCallTokens = latest.total;
     if (latest.contextTokens != null) turn.contextTokens = latest.contextTokens;
     if (latest.contextWindow && latest.contextWindow > 0) turn.contextWindow = latest.contextWindow;
     if (!live || live.turnId !== turnId) {
@@ -1889,44 +1682,6 @@ SOFTWARE.
     return parts;
   }
 
-  function codexPlusUsageEnsureChartColumns(parts, count) {
-    const desired = Math.max(20, Math.round(Number(count) || 0));
-    while (parts.bars.length < desired) {
-      const index = parts.bars.length;
-      const col = document.createElement("div");
-      col.className = "codex-plus-throughput-bar-col";
-      const tooltip = document.createElement("span");
-      tooltip.className = "codex-plus-throughput-bar-tooltip";
-      const stick = document.createElement("div");
-      stick.className = "codex-plus-throughput-bar";
-      col.append(tooltip, stick);
-      parts.barsHost.appendChild(col);
-      parts.bars.push({ col, tooltip, stick });
-
-      const xLabel = document.createElement("div");
-      xLabel.className = "codex-plus-throughput-x-index";
-      parts.xAxisHost.appendChild(xLabel);
-      parts.xLabels.push(xLabel);
-    }
-    while (parts.bars.length > desired) {
-      parts.bars.pop()?.col.remove();
-      parts.xLabels.pop()?.remove();
-    }
-    parts.xLabels.forEach((label, index) => {
-      const position = index + 1;
-      label.textContent = (position === 1 || position % 5 === 0) ? String(position) : "·";
-    });
-    parts.chartTrack.style.setProperty("--chart-count", String(desired));
-    parts.chartTrack.style.width = `${desired / 20 * 100}%`;
-    return desired;
-  }
-
-  function codexPlusUsagePinChartToLatest(parts) {
-    const scroll = parts?.chartScroll;
-    if (!scroll) return;
-    scroll.scrollLeft = scroll.scrollWidth;
-  }
-
   function codexPlusUsageBuildPopover() {
     if (codexPlusUsageState.popover) return codexPlusUsageState.popoverParts;
     const popover = document.createElement("div");
@@ -1935,88 +1690,47 @@ SOFTWARE.
     popover.setAttribute("role", "dialog");
     popover.hidden = true;
     popover.innerHTML = `
-      <div class="codex-plus-forecast">
+      <div class="codex-plus-panel codex-plus-forecast">
         <header></header>
         <div data-role="windows"></div>
       </div>
-      <div class="codex-plus-throughput-popover-head">
-        <div class="codex-plus-throughput-popover-head-left">
-          <button class="codex-plus-throughput-theme-toggle" type="button" role="switch" aria-checked="false" data-role="theme-toggle">
-            <span class="codex-plus-throughput-theme-track" aria-hidden="true">
-              <span class="codex-plus-throughput-theme-icon codex-plus-throughput-theme-sun"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.42 1.42M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path></svg></span>
-              <span class="codex-plus-throughput-theme-thumb"></span>
-              <span class="codex-plus-throughput-theme-icon codex-plus-throughput-theme-moon"><svg viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg></span>
-            </span>
+      <div class="codex-plus-panel codex-plus-speed">
+        <section>
+          <header><span data-label="title"></span><strong data-role="value"></strong></header>
+          <div class="speed-line"><span data-label="averageSpeed"></span><span data-role="average-value"></span></div>
+        </section>
+        <section data-role="context-section">
+          <header><span data-label="context"></span><small data-field="contextSize"></small><strong data-field="context"></strong></header>
+          <div class="usage-track" aria-hidden="true"><span data-role="context-fill"></span></div>
+        </section>
+        <section>
+          <button type="button" class="speed-line" data-role="token-toggle" aria-expanded="false">
+            <span data-role="consumption-label"></span><span data-field="consumption"></span>
           </button>
-          <span class="codex-plus-throughput-popover-title" data-label="title"></span>
-        </div>
-        <div class="codex-plus-throughput-popover-head-right">
-          <span class="codex-plus-throughput-popover-value" data-role="value"></span>
-          <span class="codex-plus-throughput-average-separator">/</span>
-          <span class="codex-plus-throughput-average-label" data-label="averageSpeed"></span>
-          <span class="codex-plus-throughput-average-value" data-role="average-value"></span>
-        </div>
-      </div>
-      <div class="codex-plus-throughput-context">
-        <div class="codex-plus-throughput-context-track" aria-hidden="true"><span class="codex-plus-throughput-context-fill" data-role="context-fill"></span></div>
-        <span class="codex-plus-throughput-context-value" data-field="context">--</span>
-      </div>
-      <div class="codex-plus-throughput-popover-rows">
-        <button class="codex-plus-throughput-popover-row" type="button" data-row="tool" data-interactive="true" data-role="tool-toggle" aria-expanded="false">
-          <span class="codex-plus-throughput-popover-dot"></span>
-          <span class="codex-plus-throughput-popover-label" data-label="tool"></span>
-          <span class="codex-plus-throughput-popover-number-group"><span class="codex-plus-throughput-popover-number" data-field="tool"></span><span class="codex-plus-throughput-popover-arrow" aria-hidden="true"></span></span>
-        </button>
-      </div>
-      <div class="codex-plus-throughput-popover-panel" data-role="tool-panel" hidden></div>
-      <div class="codex-plus-throughput-popover-rule"></div>
-      <div class="codex-plus-throughput-popover-rows">
-        <div class="codex-plus-throughput-popover-row" data-row="input"><span class="codex-plus-throughput-popover-dot"></span><span class="codex-plus-throughput-popover-label" data-label="input"></span><span class="codex-plus-throughput-popover-number" data-field="input"></span></div>
-        <div class="codex-plus-throughput-popover-row" data-row="output"><span class="codex-plus-throughput-popover-dot"></span><span class="codex-plus-throughput-popover-label" data-label="output"></span><span class="codex-plus-throughput-popover-number" data-field="output"></span></div>
-        <div class="codex-plus-throughput-popover-row" data-row="cacheRead"><span class="codex-plus-throughput-popover-dot"></span><span class="codex-plus-throughput-popover-label" data-label="cacheRead"></span><span class="codex-plus-throughput-popover-number" data-field="cacheRead"></span></div>
-        <div class="codex-plus-throughput-popover-row" data-row="hitRate"><span class="codex-plus-throughput-popover-dot"></span><span class="codex-plus-throughput-popover-label" data-label="hitRate"></span><span class="codex-plus-throughput-popover-number" data-field="hitRate"></span></div>
-        <button class="codex-plus-throughput-popover-row" type="button" data-row="consumption" data-interactive="true" data-role="token-toggle" aria-expanded="false">
-          <span class="codex-plus-throughput-popover-dot"></span>
-          <span class="codex-plus-throughput-popover-label" data-role="consumption-label"></span>
-          <span class="codex-plus-throughput-popover-number-group"><span class="codex-plus-throughput-popover-number" data-field="consumption"></span><span class="codex-plus-throughput-popover-arrow" aria-hidden="true"></span></span>
-        </button>
-      </div>
-      <div class="codex-plus-throughput-popover-panel" data-role="range-panel" hidden>
-        <div class="codex-plus-throughput-presets">
-          <button class="codex-plus-throughput-preset" type="button" data-range="task" data-label="presetTask" aria-pressed="true"></button>
-          <button class="codex-plus-throughput-preset" type="button" data-range="today" data-label="presetToday" aria-pressed="false"></button>
-          <button class="codex-plus-throughput-preset" type="button" data-range="yesterday" data-label="presetYesterday" aria-pressed="false"></button>
-          <button class="codex-plus-throughput-preset" type="button" data-range="week" data-label="presetWeek" aria-pressed="false"></button>
-        </div>
-        <div class="codex-plus-throughput-custom">
-          <label class="codex-plus-throughput-time"><span data-label="start"></span><input type="datetime-local" step="60" data-role="custom-start"></label>
-          <label class="codex-plus-throughput-time"><span data-label="end"></span><input type="datetime-local" step="60" data-role="custom-end"></label>
-        </div>
-      </div>
-      <div class="codex-plus-throughput-analytics">
-        <div class="codex-plus-throughput-turn-status">
-          <div class="codex-plus-throughput-turn-left">
-            <span class="codex-plus-throughput-turn-label" data-label="turnCalls"></span><span class="codex-plus-throughput-turn-call" data-field="turnCalls"></span>
-            <span class="codex-plus-throughput-turn-slash">/</span><span class="codex-plus-throughput-turn-round" data-field="turns"></span>
-          </div>
-          <div class="codex-plus-throughput-turn-right">
-            <span class="codex-plus-throughput-turn-label" data-label="totalCalls"></span><span class="codex-plus-throughput-turn-total" data-field="totalCalls"></span>
-          </div>
-        </div>
-        <div class="codex-plus-throughput-top">
-          <span class="codex-plus-throughput-top-segment"><span class="codex-plus-throughput-top-label">top1:</span><span class="codex-plus-throughput-top-value" data-field="top1Tokens"></span></span>
-          <span class="codex-plus-throughput-top-segment"><span class="codex-plus-throughput-top-label">top2:</span><span class="codex-plus-throughput-top-value" data-field="top2Tokens"></span></span>
-          <span class="codex-plus-throughput-top-segment"><span class="codex-plus-throughput-top-label">top3:</span><span class="codex-plus-throughput-top-value" data-field="top3Tokens"></span></span>
-        </div>
-        <div class="codex-plus-throughput-chart">
-          <div class="codex-plus-throughput-axis-y"><span data-field="yTop"></span><span data-field="yMid"></span><span>0</span></div>
-          <div class="codex-plus-throughput-chart-main" data-role="chart-scroll">
-            <div class="codex-plus-throughput-chart-track" data-role="chart-track">
-              <div class="codex-plus-throughput-bars" data-role="bars"></div>
-              <div class="codex-plus-throughput-axis-x" data-role="x-axis"></div>
+          <div class="codex-plus-throughput-popover-panel" data-role="range-panel" hidden>
+            <div class="codex-plus-throughput-presets">
+              <button class="codex-plus-throughput-preset" type="button" data-range="task" data-label="presetTask" aria-pressed="true"></button>
+              <button class="codex-plus-throughput-preset" type="button" data-range="today" data-label="presetToday" aria-pressed="false"></button>
+              <button class="codex-plus-throughput-preset" type="button" data-range="yesterday" data-label="presetYesterday" aria-pressed="false"></button>
+              <button class="codex-plus-throughput-preset" type="button" data-range="week" data-label="presetWeek" aria-pressed="false"></button>
             </div>
+            <label class="codex-plus-throughput-time"><span data-label="start"></span><input type="datetime-local" step="60" data-role="custom-start"></label>
+            <label class="codex-plus-throughput-time"><span data-label="end"></span><input type="datetime-local" step="60" data-role="custom-end"></label>
           </div>
-        </div>
+          <div class="speed-line"><span data-label="input"></span><span data-field="input"></span></div>
+          <div class="speed-line"><span data-label="output"></span><span data-field="output"></span></div>
+          <div class="speed-line"><span data-label="cacheRead"></span><span data-field="cacheRead"></span></div>
+          <div class="speed-line"><span data-label="hitRate"></span><span data-field="hitRate"></span></div>
+        </section>
+        <section>
+          <header><span data-label="totalCalls"></span><span data-field="totalCalls"></span></header>
+          <div class="speed-line"><span data-label="turnCalls"></span><span data-field="turnCalls"></span></div>
+          <div class="speed-line"><span data-label="turns"></span><span data-field="turns"></span></div>
+          <button type="button" class="speed-line" data-role="tool-toggle" aria-expanded="false">
+            <span data-label="tool"></span><span data-field="tool"></span>
+          </button>
+          <div class="codex-plus-throughput-popover-panel" data-role="tool-panel" hidden></div>
+        </section>
       </div>
     `;
     document.body.appendChild(popover);
@@ -2031,9 +1745,7 @@ SOFTWARE.
       forecast: popover.querySelector(".codex-plus-forecast"),
       value: popover.querySelector('[data-role="value"]'),
       averageValue: popover.querySelector('[data-role="average-value"]'),
-      themeToggle: popover.querySelector('[data-role="theme-toggle"]'),
-      chartScroll: popover.querySelector('[data-role="chart-scroll"]'),
-      chartTrack: popover.querySelector('[data-role="chart-track"]'),
+      contextSection: popover.querySelector('[data-role="context-section"]'),
       contextFill: popover.querySelector('[data-role="context-fill"]'),
       toolToggle: popover.querySelector('[data-role="tool-toggle"]'),
       toolPanel: popover.querySelector('[data-role="tool-panel"]'),
@@ -2044,14 +1756,7 @@ SOFTWARE.
       customStart: popover.querySelector('[data-role="custom-start"]'),
       customEnd: popover.querySelector('[data-role="custom-end"]'),
       fields: Object.fromEntries([...popover.querySelectorAll("[data-field]")].map((node) => [node.dataset.field, node])),
-      bars: [],
-      xLabels: [],
     };
-    const barsHost = popover.querySelector('[data-role="bars"]');
-    const xAxisHost = popover.querySelector('[data-role="x-axis"]');
-    parts.barsHost = barsHost;
-    parts.xAxisHost = xAxisHost;
-    codexPlusUsageEnsureChartColumns(parts, 20);
     const now = new Date();
     now.setMinutes(0, 0, 0);
     const initialStart = new Date(now.getTime() - 4 * 60 * 60 * 1000);
@@ -2061,9 +1766,6 @@ SOFTWARE.
     parts.customEnd.value = codexPlusUsageState.customEnd;
     parts.customStart.setAttribute("aria-label", text.labels.start);
     parts.customEnd.setAttribute("aria-label", text.labels.end);
-    parts.themeToggle.addEventListener("click", () => {
-      codexPlusUsageApplyTheme(codexPlusUsageState.theme === "light" ? "dark" : "light");
-    });
     parts.toolToggle.addEventListener("click", () => {
       codexPlusUsageState.toolExpanded = !codexPlusUsageState.toolExpanded;
       codexPlusUsageUpdatePopover(codexPlusUsageTurnSnapshot(codexPlusUsageState.turns.get(codexPlusUsageState.threadId), Date.now()));
@@ -2098,7 +1800,7 @@ SOFTWARE.
     popover.addEventListener("pointerleave", () => codexPlusUsageHidePopoverSoon());
     codexPlusUsageState.popover = popover;
     codexPlusUsageState.popoverParts = parts;
-    codexPlusUsageApplyTheme(codexPlusUsageState.theme);
+    popover.dataset.theme = codexPlusUsageState.theme;
     return parts;
   }
 
@@ -2119,24 +1821,8 @@ SOFTWARE.
     return Number.isFinite(value) ? Math.max(0, Math.round(value)).toLocaleString() : codexPlusUsageText().unavailable;
   }
 
-  function codexPlusUsageFormatM(value) {
-    if (!Number.isFinite(value)) return codexPlusUsageText().unavailable;
-    const tokens = Math.max(0, value);
-    // 小量保留有效数字，避免 1096 tokens 显示成 0.00 M。
-    if (tokens < 10_000) return String(Math.round(tokens));
-    return `${(tokens / 1_000_000).toFixed(2)} M`;
-  }
-
   function codexPlusUsageFormatPercent(value) {
     return Number.isFinite(value) ? `${(Math.max(0, value) * 100).toFixed(1)}%` : codexPlusUsageText().unavailable;
-  }
-
-  function codexPlusUsageFormatTokenWindow(value) {
-    if (!Number.isFinite(value) || value <= 0) return codexPlusUsageText().unavailable;
-    if (value >= 1_000_000) {
-      return `${Number((value / 1_000_000).toFixed(1))}M`;
-    }
-    return `${Number((value / 1_000).toFixed(1))}K`;
   }
 
   function codexPlusUsageFormatCompactTokens(value) {
@@ -2146,14 +1832,6 @@ SOFTWARE.
     if (tokens >= 999_950_000) return `${Number((tokens / 1_000_000_000).toFixed(1))}B`;
     if (tokens >= 999_950) return `${Number((tokens / 1_000_000).toFixed(1))}M`;
     return `${Number((tokens / 1_000).toFixed(1))}K`;
-  }
-
-  function codexPlusUsageFormatContext(percent, window) {
-    if (!Number.isFinite(percent)) return codexPlusUsageText().unavailable;
-    const percentText = `${Number(Math.max(0, percent).toFixed(1))}%`;
-    return window > 0
-      ? `${percentText}/${codexPlusUsageFormatTokenWindow(window)}`
-      : percentText;
   }
 
   function codexPlusUsageRenderToolDetails(snapshot) {
@@ -2188,179 +1866,22 @@ SOFTWARE.
     }
   }
 
-  function codexPlusUsageTurnGroups(samples, snapshot, liveTurnId = "", now = Date.now(), aggregation = "sum") {
-    const groups = new Map();
-    const liveKey = String(liveTurnId || (snapshot ? "live" : ""));
-    const maximum = aggregation === "max";
-    for (const sample of Array.isArray(samples) ? samples : []) {
-      const at = Number.isFinite(sample?.observedAt) ? sample.observedAt : now;
-      const key = String(sample?.turnId || ("sample:" + at));
-      const group = groups.get(key) || { turnId: key, calls: 0, tokens: 0, lastAt: 0 };
-      group.calls += 1;
-      const tokens = Number.isFinite(sample?.total) ? sample.total : 0;
-      group.tokens = maximum ? Math.max(group.tokens, tokens) : group.tokens + tokens;
-      group.lastAt = Math.max(group.lastAt, at);
-      groups.set(key, group);
+  function codexPlusUsageRenderCalls(snapshot) {
+    const { historySamples, turns, threadId, popoverParts } = codexPlusUsageState;
+    const calls = new Map();
+    for (const sample of historySamples) {
+      const key = sample.turnId || sample.observedAt;
+      calls.set(key, (calls.get(key) || 0) + 1);
     }
-    if (liveKey && snapshot) {
-      const current = groups.get(liveKey) || { turnId: liveKey, calls: 0, tokens: 0, lastAt: now };
-      current.calls = Math.max(current.calls, Number.isFinite(snapshot.samples) ? snapshot.samples : 0);
-      if (maximum && current.tokens <= 0 && (snapshot.samples ?? 0) <= 1) {
-        current.tokens = Math.max(0, Number(snapshot.usage?.total) || 0);
-      } else if (!maximum) {
-        current.tokens = Math.max(current.tokens, Number.isFinite(snapshot.usage?.total) ? snapshot.usage.total : 0);
-      }
-      current.lastAt = Math.max(current.lastAt, now);
-      groups.set(liveKey, current);
+    if (snapshot) {
+      const key = turns.get(threadId)?.turnId || "live";
+      calls.set(key, Math.max(calls.get(key) || 0, snapshot.samples || 0));
     }
-    return [...groups.values()].sort((left, right) => left.lastAt - right.lastAt);
-  }
-
-  function codexPlusUsageSampleKey(sample, index = 0) {
-    const observedAt = Number.isFinite(sample?.observedAt) ? sample.observedAt : "";
-    return [
-      String(sample?.turnId || ""),
-      observedAt,
-      sample?.input ?? "",
-      sample?.cached ?? "",
-      sample?.output ?? "",
-      sample?.total ?? "",
-    ].join("|") || `sample:${index}`;
-  }
-
-  function codexPlusUsageChartCalls(samples, snapshot, liveTurnId = "", now = Date.now()) {
-    const mergedSamples = codexPlusUsageMergeHistorySamples(samples, snapshot?.callSamples);
-    const calls = mergedSamples
-      .map((sample, index) => {
-        const tokens = Number(sample?.total);
-        if (!Number.isFinite(tokens) || tokens <= 0) return null;
-        return {
-          id: codexPlusUsageSampleKey(sample, index),
-          turnId: String(sample?.turnId || `sample:${index}`),
-          tokens,
-          observedAt: Number.isFinite(sample?.observedAt) ? sample.observedAt : now,
-          isCurrent: false,
-        };
-      })
-      .filter(Boolean)
-      .sort((left, right) => left.observedAt - right.observedAt || left.id.localeCompare(right.id));
-    if (!snapshot) return calls;
-
-    const liveKey = String(liveTurnId || "live");
-    const lastCallTokens = Number.isFinite(snapshot.lastCallTokens) && snapshot.lastCallTokens > 0
-      ? snapshot.lastCallTokens
-      : (snapshot.samples ?? 0) <= 1 ? Number(snapshot.usage?.total) : null;
-    if (!Number.isFinite(lastCallTokens) || lastCallTokens <= 0) return calls;
-
-    let latest = null;
-    for (let index = calls.length - 1; index >= 0; index -= 1) {
-      if (calls[index].turnId === liveKey) {
-        latest = calls[index];
-        break;
-      }
-    }
-    if (latest && latest.tokens === lastCallTokens) {
-      latest.isCurrent = true;
-    } else {
-      calls.push({
-        id: `live:${liveKey}:${snapshot.samples ?? 0}:${lastCallTokens}`,
-        turnId: liveKey,
-        tokens: lastCallTokens,
-        observedAt: now,
-        isCurrent: true,
-      });
-    }
-    return calls.sort((left, right) => left.observedAt - right.observedAt || left.id.localeCompare(right.id));
-  }
-
-  function codexPlusUsageChartWindow(calls) {
-    // shortcut: 图表最多渲染最近 200 次，TOP 排行仍使用完整样本。
-    return (Array.isArray(calls) ? calls : []).slice(-codexPlusUsageMaxChartBars);
-  }
-
-  function codexPlusUsageChartScale(value) {
-    const base = 100000;
-    let top = base;
-    const maximum = Number(value);
-    while (Number.isFinite(maximum) && maximum > top) top *= 2;
-    return { top, mid: top / 2 };
-  }
-
-  function codexPlusUsageFormatChartTokens(value) {
-    const text = codexPlusUsageText();
-    if (!Number.isFinite(value)) return text.unavailable;
-    const step = value >= 100_000 ? 100 : 1_000;
-    return text.chartTokens(Math.round(Math.max(0, value) / step) * step);
-  }
-
-  function codexPlusUsageTopCalls(samples, snapshot, liveTurnId = "", now = Date.now()) {
-    return codexPlusUsageChartCalls(samples, snapshot, liveTurnId, now)
-      .sort((left, right) => right.tokens - left.tokens
-        || right.observedAt - left.observedAt
-        || left.id.localeCompare(right.id));
-  }
-
-  function codexPlusUsageRenderAnalytics(snapshot) {
-    const parts = codexPlusUsageState.popoverParts;
-    if (!parts?.bars?.length) return;
-    const text = codexPlusUsageText();
-    const liveTurn = codexPlusUsageState.turns.get(codexPlusUsageState.threadId);
-    const groups = codexPlusUsageTurnGroups(
-      codexPlusUsageState.historySamples,
-      snapshot,
-      liveTurn?.turnId || "",
-      Date.now(),
-      "max",
-    );
-    const totalCalls = groups.reduce((total, group) => total + group.calls, 0);
-    parts.fields.turnCalls.textContent = snapshot ? text.calls(codexPlusUsageFormatCount(snapshot.samples)) : text.unavailable;
-    parts.fields.turns.textContent = text.rounds(groups.length);
-    parts.fields.totalCalls.textContent = codexPlusUsageFormatCount(totalCalls);
-    const rankedCalls = codexPlusUsageTopCalls(
-      codexPlusUsageState.historySamples,
-      snapshot,
-      liveTurn?.turnId || "",
-    );
-    for (let index = 0; index < 3; index += 1) {
-      const item = rankedCalls[index];
-      const number = index + 1;
-      parts.fields["top" + number + "Tokens"].textContent = item ? codexPlusUsageFormatChartTokens(item.tokens) : text.unavailable;
-    }
-    const calls = codexPlusUsageChartCalls(
-      codexPlusUsageState.historySamples,
-      snapshot,
-      liveTurn?.turnId || "",
-    );
-    const renderedCalls = codexPlusUsageChartWindow(calls);
-    const renderCount = codexPlusUsageEnsureChartColumns(parts, renderedCalls.length);
-    const scale = codexPlusUsageChartScale(
-      renderedCalls.reduce((maximum, item) => Math.max(maximum, item.tokens), 0),
-    );
-    parts.fields.yTop.textContent = codexPlusUsageFormatChartTokens(scale.top);
-    parts.fields.yMid.textContent = codexPlusUsageFormatChartTokens(scale.mid);
-    const topIds = [rankedCalls[0]?.id, rankedCalls[1]?.id, rankedCalls[2]?.id];
-    for (let index = 0; index < renderCount; index += 1) {
-      const item = renderedCalls[index] || null;
-      const ref = parts.bars[index];
-      const height = item && item.tokens > 0
-        ? Math.max(2, Math.round(item.tokens / scale.top * 90))
-        : 0;
-      ref.stick.style.height = height + "%";
-      const classes = ["codex-plus-throughput-bar-col"];
-      if (item && item.id === topIds[0]) classes.push("is-top1");
-      else if (item && item.id === topIds[1]) classes.push("is-top2");
-      else if (item && item.id === topIds[2]) classes.push("is-top3");
-      if (item?.isCurrent) classes.push("is-current");
-      ref.col.className = classes.join(" ");
-      ref.col.dataset.empty = item ? "false" : "true";
-      const summary = item
-        ? codexPlusUsageFormatChartTokens(item.tokens)
-        : "";
-      ref.tooltip.textContent = summary;
-      ref.col.title = summary;
-      parts.xLabels[index].classList.toggle("current", !!item?.isCurrent);
-    }
-    codexPlusUsagePinChartToLatest(parts);
+    const total = [...calls.values()].reduce((sum, count) => sum + count, 0);
+    const { fields } = popoverParts;
+    fields.turnCalls.textContent = codexPlusUsageFormatCount(snapshot?.samples);
+    fields.turns.textContent = codexPlusUsageFormatCount(calls.size);
+    fields.totalCalls.textContent = codexPlusUsageFormatCount(total);
   }
 
   function codexPlusUsageRememberSpeed(threadId, output, decodeMs, at) {
@@ -2429,7 +1950,7 @@ SOFTWARE.
       const message = !rows ? text.labels.loading : labels[row?.error] || labels.waiting;
       return `<section data-level="${level}">
         <header>${labels.windows[i]}<small>${reset}</small><strong>${Number(remaining.toFixed(1))}%</strong></header>
-        <div class="quota-track"><span style="width:${remaining}%"></span></div>
+        <div class="usage-track"><span style="width:${remaining}%"></span></div>
         ${row?.tokens || remaining === 0
           ? line(labels.left, row, remaining / 100) + line(labels.total, row, 1, labels[row?.basis])
           : ""}
@@ -2458,16 +1979,18 @@ SOFTWARE.
     parts.value.textContent = value;
     parts.averageValue.textContent = snapshot?.averageSpeed == null
       ? unavailable
-      : codexPlusUsageFormatSpeed(snapshot.averageSpeed);
+      : text.speed(codexPlusUsageFormatSpeed(snapshot.averageSpeed));
     const context = codexPlusUsageContextSnapshot(
       codexPlusUsageState.turns.get(codexPlusUsageState.threadId),
       codexPlusUsageState.liveContextByThread.get(codexPlusUsageState.threadId),
     );
     parts.contextFill.style.width = `${context.percent == null ? 0 : context.percent}%`;
-    parts.fields.context.textContent = codexPlusUsageFormatContext(
-      context.percent,
-      context.window,
-    );
+    parts.fields.context.textContent = context.percent == null ? unavailable : codexPlusUsageFormatPercent(context.percent / 100);
+    parts.fields.contextSize.textContent = context.window > 0
+      ? `${codexPlusUsageFormatCompactTokens(context.tokens)} / ${codexPlusUsageFormatCompactTokens(context.window)}`
+      : "";
+    parts.contextSection.dataset.level =
+      context.percent >= 80 ? "low" : context.percent >= 60 ? "warn" : "healthy";
     parts.fields.context.title = context.window > 0
       ? `${text.labels.contextWindow} ${codexPlusUsageFormatCount(context.window)}`
       : "";
@@ -2475,9 +1998,9 @@ SOFTWARE.
     parts.fields.tool.textContent = codexPlusUsageFormatDuration(snapshot?.toolMs);
     const consumption = codexPlusUsageSelectedConsumption(snapshot);
     const usage = consumption.usage;
-    parts.fields.input.textContent = codexPlusUsageFormatM(usage?.input);
-    parts.fields.output.textContent = codexPlusUsageFormatM(usage?.output);
-    parts.fields.cacheRead.textContent = codexPlusUsageFormatM(usage?.cached);
+    parts.fields.input.textContent = codexPlusUsageFormatCompactTokens(usage?.input);
+    parts.fields.output.textContent = codexPlusUsageFormatCompactTokens(usage?.output);
+    parts.fields.cacheRead.textContent = codexPlusUsageFormatCompactTokens(usage?.cached);
     parts.fields.hitRate.textContent = codexPlusUsageFormatPercent(usage?.hitRate);
     const globalRange = codexPlusUsageState.range !== "task";
     const consumptionLoading = globalRange
@@ -2511,7 +2034,7 @@ SOFTWARE.
     if (document.activeElement !== parts.customStart) parts.customStart.value = codexPlusUsageState.customStart;
     if (document.activeElement !== parts.customEnd) parts.customEnd.value = codexPlusUsageState.customEnd;
     codexPlusUsageRenderToolDetails(snapshot);
-    codexPlusUsageRenderAnalytics(snapshot);
+    codexPlusUsageRenderCalls(snapshot);
     parts.popover.setAttribute("aria-label", `${text.labels.title}：${value}，${parts.fields.context.textContent}`);
     if (!parts.popover.hidden) codexPlusUsagePositionPopover();
   }
@@ -2571,7 +2094,6 @@ SOFTWARE.
     codexPlusUsageUpdatePopover(
       codexPlusUsageTurnSnapshot(codexPlusUsageState.turns.get(codexPlusUsageState.threadId), Date.now()),
     );
-    if (!quota) codexPlusUsagePinChartToLatest(parts);
     codexPlusUsagePositionPopover();
   }
 
