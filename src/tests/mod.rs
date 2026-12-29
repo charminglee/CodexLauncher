@@ -2,6 +2,7 @@
 mod usage_tests;
 
 use std::io::{BufRead, BufReader, Write};
+use std::sync::mpsc::channel;
 
 use super::*;
 
@@ -43,19 +44,34 @@ fn injects_only_into_main_page_and_reports_script_errors() -> Result<()> {
             "Runtime.enable",
             "Page.enable",
             "Runtime.addBinding",
+            "Runtime.addBinding",
             "Runtime.evaluate",
             "Runtime.evaluate",
             "Runtime.evaluate",
         ] {
             let request: Value = serde_json::from_str(&socket.read().unwrap().into_text().unwrap()).unwrap();
             assert_eq!(request["method"], method);
-            let result = if request["id"] == 5 {
+            if request["id"] == 4 {
+                assert_eq!(request["params"]["name"], "__launcherUpdate");
+            }
+            let result = if request["id"] == 6 {
                 json!({"exceptionDetails": {"exception": {"description": "bad script"}}})
             } else {
                 json!({"result": {"type": "undefined"}})
             };
             socket
                 .send(Message::text(json!({"id":request["id"], "result": result}).to_string()))
+                .unwrap();
+        }
+        for payload in ["ready", "installing", "restart", "settled"] {
+            socket
+                .send(Message::text(
+                    json!({
+                        "method":"Runtime.bindingCalled",
+                        "params":{"name":"__launcherUpdate","payload":payload}
+                    })
+                    .to_string(),
+                ))
                 .unwrap();
         }
         let payload = json!({"id":"abc","route":"/thread-usage-history","session_id":SESSION});
@@ -84,8 +100,13 @@ fn injects_only_into_main_page_and_reports_script_errors() -> Result<()> {
     let home = fixture("bridge")?;
     fs::write(home.join("a.js"), "throw Error('bad script')")?;
     fs::write(home.join("b.js"), "window.demo = true")?;
-    let _ = serve(port, &targets[0], &home, &home);
+    let (sender, receiver) = channel();
+    let _ = serve(port, &targets[0], &home, &home, |event| sender.send(event).unwrap());
     server.join().unwrap();
+    assert_eq!(
+        receiver.try_iter().collect::<Vec<_>>(),
+        [update::Event::Installing, update::Event::Settled]
+    );
     Ok(())
 }
 
@@ -149,7 +170,7 @@ fn hot_reload_tracks_stable_changes_without_page_events() -> Result<()> {
             let request: Value = serde_json::from_str(&socket.read().unwrap().into_text().unwrap()).unwrap();
             request["params"]["expression"].as_str().unwrap_or_default().to_owned()
         };
-        for _ in 0..4 {
+        for _ in 0..5 {
             read();
         }
         assert!(read().contains("window.version = 1"));
@@ -161,7 +182,7 @@ fn hot_reload_tracks_stable_changes_without_page_events() -> Result<()> {
         assert!(read().contains("window.version = 3"));
         socket.close(None).unwrap();
     });
-    let _ = serve(port, "main", &directory, &directory);
+    let _ = serve(port, "main", &directory, &directory, |_| unreachable!());
     server.join().unwrap();
     Ok(())
 }

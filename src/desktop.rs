@@ -5,7 +5,13 @@ use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, FILETIM
 use windows::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
 };
-use windows::Win32::Storage::Packaging::Appx::GetPackageFamilyName;
+use windows::Win32::Storage::Packaging::Appx::{
+    FindPackagesByPackageFamily,
+    GetPackageFamilyName,
+    GetPackageFullName,
+    PACKAGE_FILTER_HEAD,
+    PACKAGE_FULL_NAME_MAX_LENGTH,
+};
 use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -24,6 +30,42 @@ const FAMILY: &str = "OpenAI.Codex_2p2nqsd0c76g0";
 
 pub fn app_id() -> HSTRING {
     HSTRING::from(format!("{FAMILY}!App"))
+}
+
+pub fn package_version(pid: Option<u32>) -> Result<[u16; 4]> {
+    let mut buffer = [0; PACKAGE_FULL_NAME_MAX_LENGTH as usize + 1];
+    let mut len = buffer.len() as u32;
+    let name = PWSTR(buffer.as_mut_ptr());
+    unsafe {
+        if let Some(pid) = pid {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
+            let result = GetPackageFullName(handle, &mut len, Some(name));
+            CloseHandle(handle)?;
+            result.ok()?;
+        } else {
+            let mut count = 1;
+            let mut package = PWSTR::null();
+            FindPackagesByPackageFamily(
+                &HSTRING::from(FAMILY),
+                PACKAGE_FILTER_HEAD,
+                &mut count,
+                Some(&mut package),
+                &mut len,
+                Some(name),
+                None,
+            )
+            .ok()?;
+            ensure!(count == 1, "未找到唯一的 Codex 主包。");
+        }
+    }
+    let full_name = String::from_utf16(&buffer[..len as usize - 1])?;
+    let mut parts = full_name.split('_').nth(1).unwrap_or_default().split('.');
+    let mut version = [0; 4];
+    for part in &mut version {
+        *part = parts.next().unwrap_or_default().parse()?;
+    }
+    ensure!(parts.next().is_none(), "Codex 包版本无效。");
+    Ok(version)
 }
 
 pub fn launch(port: Option<u16>) -> Result<()> {

@@ -1,14 +1,13 @@
 #![windows_subsystem = "windows"]
 
 use std::collections::HashMap;
-use std::env;
-use std::fs;
 use std::io::{ErrorKind, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::thread;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
+use std::{env, fs, thread};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -20,6 +19,7 @@ use windows::core::w;
 
 mod desktop;
 mod plugins;
+mod update;
 mod usage;
 
 #[cfg(test)]
@@ -72,42 +72,101 @@ fn run() -> Result<()> {
     let mut port = if attach {
         debug_port(&agent)?.context("没有可连接的 Codex 调试端口。")?
     } else {
-        connect_or_restart(&agent, true, &mut restart_allowed)?.context("Codex 已退出。")?
+        connect_or_restart(&agent, Connect::Startup, &mut restart_allowed)?.context("Codex 已退出。")?
     };
     let mut workers: HashMap<String, thread::JoinHandle<()>> = HashMap::new();
+    let (notify, updates) = mpsc::sync_channel(2);
+    let mut pending: Option<update::Pending> = None;
+    let mut completed = None;
     let mut connected = false;
     log("等待 Codex 主页面连接。");
     let mut start = Instant::now();
+    let mut delay = Duration::ZERO;
     loop {
+        match updates.recv_timeout(delay) {
+            // 同一旧进程的其他窗口可能还有排队的安装通知。
+            Ok((source, _)) if completed == Some(source) => {},
+            Ok((source, update::Event::Installing)) if pending.is_none() => {
+                log("侧边栏触发原生安装，等待 Codex 更新。");
+                pending = Some(update::Pending::new(source));
+            },
+            Ok((_, update::Event::Settled)) => {
+                if let Some(install) = &mut pending {
+                    install.settled(Instant::now());
+                }
+            },
+            _ => {},
+        }
+        delay = Duration::from_millis(250);
         workers.retain(|_, worker| !worker.is_finished());
-        if !desktop::ports(Some(port))?.is_empty() {
-            if let Ok(ids) = pages(&agent, port) {
-                connected = true;
-                restart_allowed = !attach;
-                for id in ids {
-                    if workers.contains_key(&id) {
+        let listening = !desktop::ports(Some(port))?.is_empty();
+        let targets = if listening { pages(&agent, port).ok() } else { None };
+        if let Some(install) = &mut pending {
+            let instances = desktop::instances()?;
+            match install.poll(Instant::now(), &instances, || desktop::package_version(None).ok()) {
+                update::Action::Wait if !listening => continue,
+                update::Action::Wait => {},
+                update::Action::Expired if listening => pending = None,
+                update::Action::Expired => {
+                    log("更新等待超时，已取消自动重启。");
+                    return Ok(());
+                },
+                update::Action::Reconnect => {
+                    if targets.is_some() && !instances.is_empty() {
+                        log("新版 Codex 已复用原调试端口。");
+                    } else {
+                        let Some(new_port) = connect_or_restart(&agent, Connect::Update, &mut restart_allowed)? else {
+                            continue;
+                        };
+                        port = new_port;
+                        connected = false;
+                        start = Instant::now();
+                        log("新版 Codex 已交由启动器接管。");
+                    }
+                    completed = Some(install.source);
+                    pending = None;
+                    if !connected {
                         continue;
                     }
-                    let target = id.clone();
-                    let home = home.clone();
-                    let directory = directory.clone();
-                    workers.insert(
-                        id,
-                        thread::spawn(move || {
-                            if let Err(error) = serve(port, &target, &home, &directory) {
-                                log(&format!("页面连接结束：{error}"));
-                            }
-                        }),
-                    );
-                }
+                },
             }
-        } else if connected || start.elapsed() > Duration::from_secs(3) {
+        }
+        if let Some(ids) = targets {
+            connected = true;
+            restart_allowed = !attach;
+            for id in ids {
+                if workers.contains_key(&id) {
+                    continue;
+                }
+                let target = id.clone();
+                let home = home.clone();
+                let directory = directory.clone();
+                let notify = notify.clone();
+                workers.insert(
+                    id,
+                    thread::spawn(move || {
+                        // 在原生安装有机会关闭窗口前，记录当前进程及其实际运行的包版本。
+                        let source = (!attach).then(update::Source::current);
+                        let on_update = |event| match &source {
+                            Some(Ok(source)) => {
+                                let _ = notify.try_send((*source, event));
+                            },
+                            Some(Err(error)) => log(&format!("无法跟踪 Codex 更新：{error}")),
+                            None => {},
+                        };
+                        if let Err(error) = serve(port, &target, &home, &directory, on_update) {
+                            log(&format!("页面连接结束：{error}"));
+                        }
+                    }),
+                );
+            }
+        } else if !listening && (connected || start.elapsed() > Duration::from_secs(3)) {
             if desktop::instances()?.is_empty() {
                 log("Codex 已退出。");
                 return Ok(());
             }
             if connected || start.elapsed() > Duration::from_secs(30) {
-                let Some(new_port) = connect_or_restart(&agent, false, &mut restart_allowed)? else {
+                let Some(new_port) = connect_or_restart(&agent, Connect::Recovery, &mut restart_allowed)? else {
                     log("Codex 已退出。");
                     return Ok(());
                 };
@@ -117,7 +176,9 @@ fn run() -> Result<()> {
                 continue;
             }
         }
-        thread::sleep(Duration::from_millis(if connected { 2000 } else { 250 }));
+        if connected && pending.is_none() {
+            delay = Duration::from_secs(2);
+        }
     }
 }
 
@@ -125,13 +186,20 @@ fn debug_port(agent: &ureq::Agent) -> Result<Option<u16>> {
     Ok(desktop::ports(None)?.into_iter().find(|p| pages(agent, *p).is_ok()))
 }
 
-fn connect_or_restart(agent: &ureq::Agent, startup: bool, restart_allowed: &mut bool) -> Result<Option<u16>> {
+#[derive(PartialEq)]
+enum Connect {
+    Startup,
+    Recovery,
+    Update,
+}
+
+fn connect_or_restart(agent: &ureq::Agent, mode: Connect, restart_allowed: &mut bool) -> Result<Option<u16>> {
     let original = desktop::instances()?;
     if !original.is_empty() {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             if let Some(port) = debug_port(agent)? {
-                if startup {
+                if mode == Connect::Startup {
                     desktop::launch(None)?;
                 }
                 return Ok(Some(port));
@@ -145,10 +213,14 @@ fn connect_or_restart(agent: &ureq::Agent, startup: bool, restart_allowed: &mut 
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let current = desktop::instances()?;
-    if current.is_empty() && !startup {
+    if current.is_empty() && mode == Connect::Recovery {
         return Ok(None);
     }
     if !current.is_empty() {
+        // 原生自动启动可能恰好发生在两次采样之间，等进程稳定后重新探测端口。
+        if mode == Connect::Update && (current != original || current.len() != 1) {
+            return Ok(None);
+        }
         if !*restart_allowed {
             bail!("未检测到 Codex 调试端口。");
         }
@@ -199,7 +271,7 @@ fn pages(agent: &ureq::Agent, port: u16) -> Result<Vec<String>> {
         .collect())
 }
 
-fn serve(port: u16, id: &str, home: &Path, directory: &Path) -> Result<()> {
+fn serve(port: u16, id: &str, home: &Path, directory: &Path, on_update: impl Fn(update::Event)) -> Result<()> {
     let timeout = Duration::from_secs(5);
     let stream = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), timeout)?;
     stream.set_read_timeout(Some(timeout))?;
@@ -228,11 +300,9 @@ fn serve(port: u16, id: &str, home: &Path, directory: &Path) -> Result<()> {
             if first {
                 send("Runtime.enable", json!({}), "Runtime.enable")?;
                 send("Page.enable", json!({}), "Page.enable")?;
-                send(
-                    "Runtime.addBinding",
-                    json!({"name":"__launcherUsage"}),
-                    "Runtime.addBinding",
-                )?;
+                for name in ["__launcherUsage", "__launcherUpdate"] {
+                    send("Runtime.addBinding", json!({"name":name}), "Runtime.addBinding")?;
+                }
             }
             let mut evaluate = |name: &str, source: Option<&str>| -> Result<()> {
                 send(
@@ -277,6 +347,11 @@ fn serve(port: u16, id: &str, home: &Path, directory: &Path) -> Result<()> {
         let params = &event["params"];
         match event["method"].as_str() {
             Some("Page.domContentEventFired") => initialize = true,
+            Some("Runtime.bindingCalled") if params["name"] == "__launcherUpdate" => match params["payload"].as_str() {
+                Some("installing") => on_update(update::Event::Installing),
+                Some("settled") => on_update(update::Event::Settled),
+                _ => {},
+            },
             Some("Runtime.bindingCalled") if params["name"] == "__launcherUsage" => {
                 let Some(payload) = params["payload"].as_str().filter(|p| p.len() <= 512) else {
                     continue;
