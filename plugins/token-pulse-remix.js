@@ -43,13 +43,12 @@ SOFTWARE.
   const codexPlusUsageStatusLineId = "codex-plus-throughput-statusline";
   const codexPlusUsagePopoverId = "codex-plus-throughput-popover";
   const codexPlusUsageStyleId = "codex-plus-throughput-statusline-style";
-  const codexPlusUsageVersion = 58;
+  const codexPlusUsageVersion = 59;
   const codexPlusUsageActiveTickMs = 1000;
   const codexPlusUsageIdleTickMs = 4000;
   const codexPlusUsageStaleTickMs = 15_000;
   const codexPlusUsageLiveContextRefreshMs = 2000;
   const codexPlusUsageMaxTurns = 32;
-  const codexPlusUsageMaxLiveSamples = 512;
   const codexPlusUsagePopoverHideMs = 120;
   // 模型真实峰值约 400 tok/s，仪表盘满偏刻度按此对齐。
   const codexPlusUsageSpeedPeak = 400;
@@ -219,7 +218,7 @@ SOFTWARE.
         offline: "Local Codex usage unavailable",
       },
       labels: {
-        title: "Request speed",
+        title: "Last request speed",
         tool: "Tools",
         toolKinds: {
           memory: "Memory",
@@ -662,8 +661,10 @@ SOFTWARE.
       decodeStartedAt: null,
       decodeMs: 0,
       pendingDecodeMs: 0,
-      pendingOutput: null,
-      settledCalls: [],
+      pendingCall: null,
+      measuredCalls: new Set(),
+      measuredOutput: 0,
+      measuredDecodeMs: 0,
       activeSkills: [],
       historySeeded: false,
       observedFromStart: false,
@@ -688,17 +689,13 @@ SOFTWARE.
 
   // 用量和解码结束通知可能先后到达，缺失的计数或时长不能带入下一次请求。
   function codexPlusUsageSettleCall(turn) {
-    if (turn.pendingOutput == null || turn.decodeStartedAt != null) return;
-    const output = turn.pendingOutput;
+    if (!turn.pendingCall || turn.decodeStartedAt != null) return;
+    const { output, cumulative } = turn.pendingCall;
     const decodeMs = turn.pendingDecodeMs;
-    turn.pendingOutput = null;
+    turn.pendingCall = null;
     turn.pendingDecodeMs = 0;
-    if (!(output > 0 && decodeMs > 0)) return;
-    turn.settledCalls.push({ output, decodeMs });
     codexPlusUsageRememberSpeed(turn.threadId, output, decodeMs, Date.now());
-    if (turn.settledCalls.length > codexPlusUsageMaxLiveSamples) {
-      turn.settledCalls.splice(0, turn.settledCalls.length - codexPlusUsageMaxLiveSamples);
-    }
+    codexPlusUsageRecordTurnSpeed(turn, output, decodeMs, cumulative);
   }
 
   function codexPlusUsageCloseActiveTools(turn, at) {
@@ -890,7 +887,10 @@ SOFTWARE.
         turn.usageSamples += 1;
         // 只有累计用量时，首条通知只能建立基准。
         const hasBaseline = previousOutput != null && current.output >= previousOutput;
-        turn.pendingOutput = usage.last ? previous.output : (hasBaseline ? outputDelta : 0);
+        turn.pendingCall = {
+          output: usage.last ? previous.output : (hasBaseline ? outputDelta : 0),
+          cumulative: current.total,
+        };
         codexPlusUsageSettleCall(turn);
       }
       turn.skipMatchingUsage = false;
@@ -917,17 +917,18 @@ SOFTWARE.
     return outputTokens > 0 && decodeMs > 0 ? outputTokens / (decodeMs / 1000) : null;
   }
 
-  function codexPlusUsageAverageSpeed(calls) {
-    let output = 0;
-    let decodeMs = 0;
-    for (const call of calls) {
-      if (call.output < codexPlusUsageSpeedMinimumOutputTokens
-          || call.decodeMs < codexPlusUsageSpeedMinimumDecodeMs
-          || codexPlusUsageDecodeSpeed(call.output, call.decodeMs) > codexPlusUsageSpeedPeak) continue;
-      output += call.output;
-      decodeMs += call.decodeMs;
-    }
-    return codexPlusUsageDecodeSpeed(output, decodeMs);
+  function codexPlusUsageMeasuredSpeed(output, decodeMs) {
+    if (!(output >= codexPlusUsageSpeedMinimumOutputTokens && decodeMs >= codexPlusUsageSpeedMinimumDecodeMs)) return null;
+    const speed = codexPlusUsageDecodeSpeed(output, decodeMs);
+    return speed <= codexPlusUsageSpeedPeak ? speed : null;
+  }
+
+  function codexPlusUsageRecordTurnSpeed(turn, output, decodeMs, key) {
+    // 实时通知和历史记录用相同的累计 Token 数标识一次请求。
+    if (turn.measuredCalls.has(key) || codexPlusUsageMeasuredSpeed(output, decodeMs) == null) return;
+    turn.measuredCalls.add(key);
+    turn.measuredOutput += output;
+    turn.measuredDecodeMs += decodeMs;
   }
 
   // 未收到 turn/completed 时（例如切换会话漏收结束通知），在无活跃事件或解码超时后冻结在最后事件时刻，避免速度随时间持续衰减。
@@ -1064,7 +1065,7 @@ SOFTWARE.
       codexPlusUsageState.liveContextByThread.get(turn.threadId),
     );
     return {
-      averageSpeed: codexPlusUsageAverageSpeed(turn.settledCalls),
+      averageSpeed: codexPlusUsageDecodeSpeed(turn.measuredOutput, turn.measuredDecodeMs),
       ttftMs,
       decodeMs,
       toolMs,
@@ -1136,6 +1137,9 @@ SOFTWARE.
     const turn = live?.turnId === turnId
       ? live
       : codexPlusUsageCreateTurn(threadId, turnId, attempts[0].observedAt);
+    for (const sample of attempts) {
+      codexPlusUsageRecordTurnSpeed(turn, sample.output, sample.decodeMs, sample.cumulative ?? `at:${sample.observedAt}`);
+    }
     turn.inputTokens = sums.input;
     turn.cachedInputTokens = sums.cached;
     turn.outputTokens = sums.output;
@@ -1886,10 +1890,9 @@ SOFTWARE.
 
   function codexPlusUsageRememberSpeed(threadId, output, decodeMs, at) {
     const speeds = codexPlusUsageState.lastSpeeds;
-    if (!(decodeMs >= codexPlusUsageSpeedMinimumDecodeMs && output >= codexPlusUsageSpeedMinimumOutputTokens)
-        || at <= (speeds.get(threadId)?.at ?? 0)) return;
-    const speed = codexPlusUsageDecodeSpeed(output, decodeMs);
-    if (speed > codexPlusUsageSpeedPeak) return;
+    if (at <= (speeds.get(threadId)?.at ?? 0)) return;
+    const speed = codexPlusUsageMeasuredSpeed(output, decodeMs);
+    if (speed == null) return;
     speeds.set(threadId, { speed, at });
     codexPlusUsageTrimMap(speeds, codexPlusUsageMaxTurns, threadId);
   }
