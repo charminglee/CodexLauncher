@@ -43,7 +43,7 @@ SOFTWARE.
   const codexPlusUsageStatusLineId = "codex-plus-throughput-statusline";
   const codexPlusUsagePopoverId = "codex-plus-throughput-popover";
   const codexPlusUsageStyleId = "codex-plus-throughput-statusline-style";
-  const codexPlusUsageVersion = 54;
+  const codexPlusUsageVersion = 55;
   const codexPlusUsageActiveTickMs = 1000;
   const codexPlusUsageIdleTickMs = 4000;
   const codexPlusUsageStaleTickMs = 15_000;
@@ -145,6 +145,7 @@ SOFTWARE.
         quotaReset: (time) => `${time} 重置`,
         forecast: {
           title: "额度预测", windows: ["5 小时", "7 天"],
+          spent: "7D 已用合计", unknown: "未知模型",
           left: "剩余", total: "总计", previous: "上期估算", low: "样本较少",
           missing: "Codex 暂未提供额度数据", waiting: "等待更多用量记录", unmatched: "本地没有匹配的额度记录",
           offline: "暂时无法读取 Codex 本地用量",
@@ -218,6 +219,7 @@ SOFTWARE.
       quotaReset: (time) => `Resets ${time}`,
       forecast: {
         title: "Quota forecast", windows: ["5 hours", "7 days"],
+        spent: "7D used", unknown: "Unknown model",
         left: "Left", total: "Total", previous: "Prior", low: "Early",
         missing: "No quota reported by Codex", waiting: "Waiting for more usage", unmatched: "No matching local quota records",
         offline: "Local Codex usage unavailable",
@@ -344,7 +346,9 @@ SOFTWARE.
       .codex-plus-forecast header{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:2px 6px;font-size:13px;font-weight:650}
       .codex-plus-forecast small{color:var(--muted);font-size:11px;font-weight:450}
       .codex-plus-forecast section{--accent:var(--healthy);padding-top:10px}
-      .codex-plus-forecast section+section{margin-top:10px;border-top:1px solid color-mix(in srgb,currentColor 12%,transparent)}
+      .codex-plus-forecast section+section,.codex-plus-forecast .quota-spent{margin-top:10px;border-top:1px solid color-mix(in srgb,currentColor 12%,transparent)}
+      .codex-plus-forecast .quota-spent{padding-top:8px}
+      .codex-plus-forecast .quota-spent .quota-line span:first-child{overflow-wrap:anywhere}
       .codex-plus-forecast section[data-level="warn"]{--accent:var(--warn)}
       .codex-plus-forecast section[data-level="low"]{--accent:var(--low)}
       .codex-plus-forecast strong{color:var(--accent);font-size:14px}
@@ -2402,9 +2406,10 @@ SOFTWARE.
     const fingerprint = JSON.stringify([quota, rows]);
     if (parts.forecastFingerprint === fingerprint) return;
     parts.forecastFingerprint = fingerprint;
-    const formatUsd = (value) => {
+    const formatUsd = (value, partial) => {
       if (value == null) return "—";
-      return value > 0 && value < 0.01 ? "&lt;$0.01" : `$${value.toFixed(2)}`;
+      if (value > 0 && value < 0.01) return partial ? "&gt;$0.00" : "&lt;$0.01";
+      return `${partial ? "≥" : ""}$${value.toFixed(2)}`;
     };
     const sections = quota.map((limit, i) => {
       if (!limit) return "";
@@ -2414,19 +2419,25 @@ SOFTWARE.
       const reset = limit.resetsAt ? text.quotaReset(new Date(limit.resetsAt * 1000).toLocaleString(undefined, {
         month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
       })) : "";
-      const line = (label, fraction, hint = "") => {
-        const tokens = fraction === 0 ? "0" : row?.tokens ? codexPlusUsageFormatCompactTokens(row.tokens * fraction) : "—";
-        const usd = fraction === 0 ? 0 : row?.dollars ? row.dollars * fraction : null;
-        return `<div class="quota-line"><span>${label}<small>${hint}</small></span><span>${tokens}</span><span>${formatUsd(usd)}</span></div>`;
+      const line = (label, usage, fraction = 1, hint = "") => {
+        const tokens = fraction === 0 ? "0" : usage?.tokens != null ? codexPlusUsageFormatCompactTokens(usage.tokens * fraction) : "—";
+        const usd = fraction === 0 ? 0 : usage?.dollars != null ? usage.dollars * fraction : null;
+        const name = label.replaceAll("&", "&amp;").replaceAll("<", "&lt;");
+        return `<div class="quota-line"><span>${name}${hint ? `<small>${hint}</small>` : ""}</span><span>${tokens}</span><span>${formatUsd(usd, usage?.partial)}</span></div>`;
       };
+      const spent = row?.spent;
       const message = !rows ? text.labels.loading : labels[row?.error] || labels.waiting;
       return `<section data-level="${level}">
         <header>${labels.windows[i]}<small>${reset}</small><strong>${Number(remaining.toFixed(1))}%</strong></header>
         <div class="quota-track"><span style="width:${remaining}%"></span></div>
         ${row?.tokens || remaining === 0
-          ? line(labels.left, remaining / 100) + line(labels.total, 1, labels[row?.basis] || "")
+          ? line(labels.left, row, remaining / 100) + line(labels.total, row, 1, labels[row?.basis])
           : ""}
         ${!row?.tokens ? `<small>${message}</small>` : ""}
+        ${spent ? `<div class="quota-spent">
+          ${line(labels.spent, spent)}
+          ${spent.models.map((model) => line(model.name || labels.unknown, model)).join("")}
+        </div>` : ""}
       </section>`;
     }).join("");
     parts.forecast.querySelector("header").textContent = labels.title;
@@ -2852,14 +2863,28 @@ SOFTWARE.
         }
       }
       if (!rows.length) return { error: "unmatched" };
-      if (used <= 0) return null;
+      const models = new Map();
       let tokens = 0, dollars = 0;
       for (const row of rows) {
+        const cost = codexPlusUsageRequestCost(row, prices);
         tokens += row.total;
-        dollars += codexPlusUsageRequestCost(row, prices) ?? 0;
+        dollars += cost ?? 0;
+        if (i === 1) {
+          const model = models.get(row.model) ?? { name: row.model, tokens: 0, dollars: null };
+          model.tokens += row.total;
+          if (cost != null) model.dollars = (model.dollars ?? 0) + cost;
+          models.set(row.model, model);
+        }
       }
+      // 本期用量直接取匹配的周记录，即使额度百分比仍为 0 也能显示。
+      const spent = i === 1 ? {
+        tokens, dollars: dollars || null,
+        models: [...models.values()].sort((a, b) => b.tokens - a.tokens || a.name.localeCompare(b.name)),
+      } : null;
+      if (spent) spent.partial = spent.models.some((model) => model.dollars == null);
+      if (used <= 0) return spent ? { spent } : null;
       const scale = 100 / used;
-      return { tokens: tokens * scale, dollars: dollars > 0 ? dollars * scale : null, basis };
+      return { tokens: tokens * scale, dollars: dollars > 0 ? dollars * scale : null, basis, spent };
     });
   }
 
