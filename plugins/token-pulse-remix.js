@@ -43,7 +43,7 @@ SOFTWARE.
   const codexPlusUsageStatusLineId = "codex-plus-throughput-statusline";
   const codexPlusUsagePopoverId = "codex-plus-throughput-popover";
   const codexPlusUsageStyleId = "codex-plus-throughput-statusline-style";
-  const codexPlusUsageVersion = 59;
+  const codexPlusUsageVersion = 60;
   const codexPlusUsageActiveTickMs = 1000;
   const codexPlusUsageIdleTickMs = 4000;
   const codexPlusUsageStaleTickMs = 15_000;
@@ -143,6 +143,7 @@ SOFTWARE.
         forecast: {
           title: "额度预测", windows: ["5 小时", "7 天"],
           spent: "7D 已用合计", unknown: "未知模型",
+          history: "历史记录", used: "已用", tokens: "Tokens", cost: "估价",
           left: "剩余", total: "总计", previous: "上期估算", low: "样本较少",
           missing: "Codex 暂未提供额度数据", waiting: "等待更多用量记录", unmatched: "本地没有匹配的额度记录",
           offline: "暂时无法读取 Codex 本地用量",
@@ -213,6 +214,7 @@ SOFTWARE.
       forecast: {
         title: "Quota forecast", windows: ["5 hours", "7 days"],
         spent: "Usage", unknown: "Unknown model",
+        history: "History", used: "Used", tokens: "Tokens", cost: "Cost",
         left: "Left", total: "Total", previous: "Prior", low: "Early",
         missing: "No quota reported by Codex", waiting: "Waiting for more usage", unmatched: "No matching local quota records",
         offline: "Local Codex usage unavailable",
@@ -333,6 +335,12 @@ SOFTWARE.
       .codex-plus-forecast .quota-line+.quota-line{font-size:12px;font-weight:450;color:var(--muted)}
       .codex-plus-forecast .quota-line span:last-child{min-width:68px;text-align:right}
       .codex-plus-forecast .quota-line small{display:inline-block;margin-left:6px;white-space:nowrap}
+      .codex-plus-forecast .quota-history{width:100%;border-collapse:collapse;font:inherit;color:inherit}
+      .codex-plus-forecast .quota-history :is(th,td){padding:0 0 0 8px;text-align:right;white-space:nowrap;color:var(--muted);font-weight:450}
+      .codex-plus-forecast .quota-history :is(th,td):first-child{padding:0;text-align:left;white-space:normal}
+      .codex-plus-forecast .quota-history :is(th,td):last-child{width:68px;padding-left:10px;box-sizing:content-box}
+      .codex-plus-forecast .quota-history th{font-size:11px}
+      .codex-plus-forecast .quota-history th:first-child{color:inherit;font-size:13px;font-weight:600}
       .codex-plus-speed>section:first-child{padding-top:0}
       .codex-plus-speed [data-role="context-section"]+section{margin-top:0;border:0;padding-top:0}
       .codex-plus-speed .speed-line{display:flex;align-items:baseline;justify-content:space-between;gap:8px;font-size:12px;font-weight:450;color:var(--muted)}
@@ -1930,6 +1938,7 @@ SOFTWARE.
     const fingerprint = JSON.stringify([quota, rows]);
     if (parts.forecastFingerprint === fingerprint) return;
     parts.forecastFingerprint = fingerprint;
+    const percent = (value) => `${Number(value.toFixed(1))}%`;
     const formatUsd = (value, partial) => {
       if (value == null) return "—";
       if (value > 0 && value < 0.01) return partial ? "&gt;$0.00" : "&lt;$0.01";
@@ -1952,15 +1961,29 @@ SOFTWARE.
       const spent = row?.spent;
       const message = !rows ? text.labels.loading : labels[row?.error] || labels.waiting;
       return `<section data-level="${level}">
-        <header>${labels.windows[i]}<small>${reset}</small><strong>${Number(remaining.toFixed(1))}%</strong></header>
+        <header>${labels.windows[i]}<small>${reset}</small><strong>${percent(remaining)}</strong></header>
         <div class="usage-track"><span style="width:${remaining}%"></span></div>
         ${row?.tokens || remaining === 0
           ? line(labels.left, row, remaining / 100) + line(labels.total, row, 1, labels[row?.basis])
           : ""}
         ${!row?.tokens ? `<small>${message}</small>` : ""}
         ${spent ? `<div class="quota-spent">
-          ${line(labels.spent, spent)}
+          ${line(labels.spent, spent, 1, percent(100 - remaining))}
           ${spent.models.map((model) => line(model.name || labels.unknown, model)).join("")}
+        </div>` : ""}
+        ${row?.history?.length ? `<div class="quota-spent">
+          <table class="quota-history">
+            <thead><tr><th>${labels.history}</th><th>${labels.used}</th><th>${labels.tokens}</th><th>${labels.cost}</th></tr></thead>
+            <tbody>${row.history.map((week) => {
+              const end = new Date(week.reset * 1000);
+              const time = end.toLocaleString(undefined, {
+                month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+              });
+              return `<tr><td title="${text.quotaReset(end.toLocaleString())}">${time}</td>
+                <td>${percent(week.used)}</td><td>${codexPlusUsageFormatCompactTokens(week.tokens)}</td>
+                <td>${formatUsd(week.dollars, week.partial)}</td></tr>`;
+            }).join("")}</tbody>
+          </table>
         </div>` : ""}
       </section>`;
     }).join("");
@@ -2365,12 +2388,32 @@ SOFTWARE.
     return Number.isFinite(cost) && cost > 0 ? cost : null;
   }
 
+  function codexPlusUsageSumQuota(rows, prices, byModel = false) {
+    const models = new Map();
+    let tokens = 0, dollars = 0, partial = false;
+    for (const row of rows) {
+      const cost = codexPlusUsageRequestCost(row, prices);
+      tokens += row.total;
+      dollars += cost ?? 0;
+      if (cost == null) partial = true;
+      if (byModel) {
+        const model = models.get(row.model) ?? { name: row.model, tokens: 0, dollars: null };
+        model.tokens += row.total;
+        if (cost != null) model.dollars = (model.dollars ?? 0) + cost;
+        models.set(row.model, model);
+      }
+    }
+    const usage = { tokens, dollars: dollars || null, partial };
+    if (byModel) usage.models = [...models.values()].sort((a, b) => b.tokens - a.tokens || a.name.localeCompare(b.name));
+    return usage;
+  }
+
   async function codexPlusUsageLoadForecast(quota) {
     const [result, prices] = await Promise.all([
       window.codexLauncher.call("/quota-usage", {}),
       codexPlusUsagePrices(),
     ]);
-    return quota.map((limit, i) => {
+    const forecast = quota.map((limit, i) => {
       if (!limit) return null;
       const candidates = result.rows.filter((row) => row.minutes === (i ? 10_080 : 300)
         && (!quota[1]?.resetsAt || codexPlusUsageSameReset(row.week, quota[1].resetsAt)));
@@ -2388,29 +2431,35 @@ SOFTWARE.
         }
       }
       if (!rows.length) return { error: "unmatched" };
-      const models = new Map();
-      let tokens = 0, dollars = 0;
-      for (const row of rows) {
-        const cost = codexPlusUsageRequestCost(row, prices);
-        tokens += row.total;
-        dollars += cost ?? 0;
-        if (i === 1) {
-          const model = models.get(row.model) ?? { name: row.model, tokens: 0, dollars: null };
-          model.tokens += row.total;
-          if (cost != null) model.dollars = (model.dollars ?? 0) + cost;
-          models.set(row.model, model);
-        }
-      }
       // 本期用量直接取匹配的周记录，即使额度百分比仍为 0 也能显示。
-      const spent = i === 1 ? {
-        tokens, dollars: dollars || null,
-        models: [...models.values()].sort((a, b) => b.tokens - a.tokens || a.name.localeCompare(b.name)),
-      } : null;
-      if (spent) spent.partial = spent.models.some((model) => model.dollars == null);
+      const usage = codexPlusUsageSumQuota(rows, prices, i === 1);
+      const spent = i === 1 ? usage : null;
       if (used <= 0) return spent ? { spent } : null;
       const scale = 100 / used;
+      const { tokens, dollars } = usage;
       return { tokens: tokens * scale, dollars: dollars > 0 ? dollars * scale : null, basis, spent };
     });
+    if (forecast[1]) {
+      const now = Date.now();
+      const closed = result.rows.filter((row) => row.minutes === 10_080 && row.reset > 0 && row.reset * 1000 <= now
+        && !codexPlusUsageSameReset(row.reset, quota[1].resetsAt)).sort((a, b) => b.reset - a.reset);
+      const weeks = [];
+      for (const row of closed) {
+        let week = weeks.at(-1);
+        if (!codexPlusUsageSameReset(row.reset, week?.reset)) {
+          week = { reset: row.reset, used: 0, rows: [] };
+          weeks.push(week);
+        }
+        week.rows.push(row);
+        week.used = Math.max(week.used, row.used);
+      }
+      // 尚未扣费时，单次请求上报的临时重置时间可能随请求移动。
+      forecast[1].history = weeks
+        .filter(({ used, rows }) => used > 0 || rows.some((row) => row.calls > 1))
+        .slice(0, 5)
+        .map(({ reset, used, rows }) => ({ reset, used, ...codexPlusUsageSumQuota(rows, prices) }));
+    }
+    return forecast;
   }
 
   function codexPlusUsageQuotaSnapshot() {
