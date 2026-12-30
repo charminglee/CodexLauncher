@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use walkdir::WalkDir;
+
+const WEEK_MS: i64 = 7 * 86_400_000;
 
 #[derive(Default)]
 pub struct Usage {
@@ -26,6 +28,7 @@ struct Rollout {
     response_end: Option<i64>,
     seen:         HashSet<u64>,
     history:      Vec<Sample>,
+    weekly_used:  HashMap<u64, f64>,
     limits:       Value,
 }
 
@@ -42,7 +45,7 @@ struct Sample {
     context:    Option<u64>,
     decode_ms:  Option<i64>,
     resets:     [u64; 2],
-    used:       [f64; 2],
+    short_used: f64,
 }
 
 #[derive(Default)]
@@ -75,7 +78,8 @@ impl Usage {
         }
         if route == "/quota-usage" {
             let now = UNIX_EPOCH.elapsed()?.as_millis() as i64;
-            return self.aggregate(home, now - 7 * 86_400_000, now, true);
+            // 本期加上最近五期，保留最早一期重置前完整的七天。
+            return self.aggregate(home, now - 6 * WEEK_MS, now, true);
         }
         ensure!(
             matches!(route, "/thread-usage-history" | "/thread-usage-live"),
@@ -147,16 +151,27 @@ impl Usage {
         ensure!(0 <= start && start <= end, "用量时间范围无效");
         let mut total = Totals::default();
         let mut groups = HashMap::new();
+        let mut weekly_used = BTreeMap::<u64, f64>::new();
         let mut paths = HashSet::new();
         for path in Self::paths(home) {
             let Ok(metadata) = path.metadata() else { continue };
             if metadata.modified()?.duration_since(UNIX_EPOCH)?.as_millis() < start as u128 {
+                // 切换到今日等较短的用量范围时，保留已读取的周记录。
+                if !quota {
+                    paths.insert(path);
+                }
                 continue;
             }
             paths.insert(path.clone());
             let log = self.logs.entry(path.clone()).or_default();
             if metadata.len() != log.offset {
                 log.refresh(&path)?;
+            }
+            if quota {
+                for (&reset, &percent) in &log.weekly_used {
+                    let used = weekly_used.entry(reset).or_default();
+                    *used = used.max(percent);
+                }
             }
             for sample in &log.history {
                 if !(start..=end).contains(&sample.at) {
@@ -167,7 +182,10 @@ impl Usage {
                     continue;
                 }
                 for (index, reset) in sample.resets.iter().copied().enumerate() {
-                    if reset == 0 {
+                    if reset == 0
+                        || (index == 0 && sample.at < end - WEEK_MS)
+                        || (index == 1 && reset < ((start + WEEK_MS) / 1000) as u64)
+                    {
                         continue;
                     }
                     // 周重置时间参与短周期分组，避免同时使用的不同账号合并。
@@ -180,7 +198,9 @@ impl Usage {
                     );
                     let group = groups.entry(key).or_insert_with(Totals::default);
                     group.add(sample);
-                    group.used = group.used.max(sample.used[index]);
+                    if index == 0 {
+                        group.used = group.used.max(sample.short_used);
+                    }
                 }
             }
         }
@@ -194,10 +214,18 @@ impl Usage {
         let rows: Vec<_> = groups
             .into_iter()
             .map(|((index, reset, week, model, long), group)| {
+                let used = if index == 0 {
+                    group.used
+                } else {
+                    weekly_used
+                        .range(reset.saturating_sub(2)..=reset.saturating_add(2))
+                        .map(|(_, &percent)| percent)
+                        .fold(0., f64::max)
+                };
                 json!({
                     "minutes": ([300, 10080][index]), "reset":reset, "week":week, "model":model, "long":long,
                     "input":group.input, "cached":group.cached, "write":group.write, "output":group.output,
-                    "total":group.total, "used":group.used, "calls":group.calls
+                    "total":group.total, "used":used, "calls":group.calls
                 })
             })
             .collect();
@@ -281,7 +309,7 @@ impl Rollout {
 
         let limits = &payload["rate_limits"];
         let mut resets = [0; 2];
-        let mut used = [0.; 2];
+        let mut short_used = 0.;
         if limits["limit_id"] == "codex" {
             let mut windows = Vec::new();
             for key in ["primary", "secondary"] {
@@ -294,9 +322,18 @@ impl Rollout {
                 };
                 let reset = window["resets_at"].as_u64();
                 windows.push(json!({"windowDurationMins":minutes, "usedPercent":percent, "resetsAt":reset}));
-                if let Some(index) = [300, 10080].iter().position(|&duration| duration == minutes) {
-                    resets[index] = reset.unwrap_or_default();
-                    used[index] = percent;
+                match (minutes, reset) {
+                    (300, Some(reset)) => {
+                        resets[0] = reset;
+                        short_used = percent;
+                    },
+                    (10080, Some(reset)) => {
+                        resets[1] = reset;
+                        // 纯额度更新和重复的用量通知也可能带来更高的周已用百分比。
+                        let used = self.weekly_used.entry(reset).or_default();
+                        *used = used.max(percent);
+                    },
+                    _ => {},
                 }
             }
             if !windows.is_empty() {
@@ -332,7 +369,7 @@ impl Rollout {
             context: info["model_context_window"].as_u64(),
             decode_ms,
             resets,
-            used,
+            short_used,
         });
     }
 }

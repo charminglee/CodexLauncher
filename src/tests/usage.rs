@@ -58,3 +58,39 @@ fn aggregates_sessions_and_archives_by_time_and_quota_cycle() -> Result<()> {
     assert_eq!(usage.query(&home, &range, "")?["total"], 150);
     Ok(())
 }
+
+#[test]
+fn weekly_history_includes_the_oldest_cycle_and_quota_updates_without_new_tokens() -> Result<()> {
+    let home = fixture("quota-history-weeks")?;
+    let now = OffsetDateTime::now_utc().replace_nanosecond(0)?;
+    let mut data = String::new();
+    for days in [34, 36] {
+        let reset = now - time::Duration::days(days);
+        let at = reset - time::Duration::days(5);
+        let timestamp = format!("{}T{:02}:{:02}:{:02}Z", at.date(), at.hour(), at.minute(), at.second());
+        let mut event = json!({"timestamp":timestamp,"type":"event_msg","payload":{"type":"token_count",
+            "rate_limits":{"limit_id":"codex",
+                "primary":{"window_minutes":300,"used_percent":25,"resets_at":at.unix_timestamp()+600},
+                "secondary":{"window_minutes":10080,"used_percent":78,"resets_at":reset.unix_timestamp()}},
+            "info":{"total_token_usage":{"total_tokens":days*100},"last_token_usage":{"total_tokens":150}}}});
+        data.push_str(&format!("{event}\r\n"));
+        event["payload"]["rate_limits"]["secondary"]["used_percent"] = json!(95);
+        data.push_str(&format!("{event}\r\n"));
+        event["payload"]["info"] = Value::Null;
+        event["payload"]["rate_limits"]["secondary"]["resets_at"] = json!(reset.unix_timestamp() + 1);
+        event["payload"]["rate_limits"]["secondary"]["used_percent"] = json!(100);
+        data.push_str(&format!("{event}\r\n"));
+    }
+    fs::write(home.join("sessions/rollout-weeks.jsonl"), data)?;
+
+    let mut usage = usage::Usage::default();
+    let result = usage.query(&home, "/quota-usage", "")?;
+    let rows = result["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["minutes"], 10080);
+    assert_eq!(rows[0]["reset"], (now - time::Duration::days(34)).unix_timestamp());
+    assert_eq!(rows[0]["calls"], 1);
+    assert_eq!(rows[0]["total"], 150);
+    assert_eq!(rows[0]["used"], 100.0);
+    Ok(())
+}
