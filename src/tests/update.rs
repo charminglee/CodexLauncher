@@ -1,3 +1,5 @@
+use serde_json::json;
+
 use super::*;
 
 const VERSION: [u16; 4] = [26, 12, 9, 0];
@@ -21,10 +23,72 @@ fn waits_for_both_process_exit_and_a_newer_registration() {
         pending.poll(now, &[source().process], || panic!("仍在安装")),
         Action::Wait
     );
+    assert_eq!(pending.poll(now, &[], || Some(NEWER)), Action::Wait);
+    let now = now + Duration::from_secs(1);
     for version in [None, Some(VERSION), Some([26, 12, 8, 0])] {
         assert_eq!(pending.poll(now, &[], || version), Action::Wait);
     }
     assert_eq!(pending.poll(now, &[], || Some(NEWER)), Action::Reconnect);
+}
+
+#[test]
+fn native_handoff_covers_a_gap_without_a_renderer_notification() -> Result<()> {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join(".tmp/update-handoff");
+    fs::create_dir_all(&directory)?;
+    let record = json!({
+        "outcome": "handoff",
+        "attempt": {
+            "family": desktop::FAMILY, "from": "26.12.9.0", "trigger": "user", "handoffAtMs": 1000
+        }
+    });
+    fs::write(directory.join("100-update.source.json"), record.to_string())?;
+    fs::write(directory.join("200-update.destination.json"), "{}")?;
+    let old = source();
+    assert_eq!(old.recent_handoff(&directory, 3836), Some(true));
+    assert_eq!(old.recent_handoff(&directory, 91_001), Some(false));
+    assert_eq!(
+        Source { version: NEWER, ..old }.recent_handoff(&directory, 3836),
+        Some(false)
+    );
+
+    let now = Instant::now();
+    let mut pending = Pending::new(old);
+    assert_eq!(pending.poll(now, &[], || None), Action::Wait);
+    let mut next = old.process;
+    next.dwProcessId += 1;
+    assert_eq!(
+        pending.poll(now + Duration::from_millis(244), &[next], || Some(NEWER)),
+        Action::Reconnect
+    );
+    Ok(())
+}
+
+#[test]
+fn ignores_cancelled_automatic_and_unrelated_updates() -> Result<()> {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join(".tmp/update-cancelled");
+    fs::create_dir_all(&directory)?;
+    let mut record = json!({
+        "outcome": "handoff",
+        "attempt": {
+            "family": desktop::FAMILY, "from": "26.12.9.0", "trigger": "user", "handoffAtMs": 1000
+        }
+    });
+    fs::write(directory.join("100-old.source.json"), record.to_string())?;
+    let latest = directory.join("200-new.source.json");
+    for outcome in ["cancelled", "failed", "accepted"] {
+        record["outcome"] = json!(outcome);
+        fs::write(&latest, record.to_string())?;
+        assert_eq!(source().recent_handoff(&directory, 2000), Some(false));
+    }
+    record["outcome"] = json!("handoff");
+    record["attempt"]["trigger"] = json!("idle");
+    fs::write(&latest, record.to_string())?;
+    assert_eq!(source().recent_handoff(&directory, 2000), Some(false));
+    record["attempt"]["trigger"] = json!("user");
+    record["attempt"]["family"] = json!("other");
+    fs::write(&latest, record.to_string())?;
+    assert_eq!(source().recent_handoff(&directory, 2000), Some(false));
+    Ok(())
 }
 
 #[test]

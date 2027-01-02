@@ -76,6 +76,7 @@ fn run() -> Result<()> {
     };
     let mut workers: HashMap<String, thread::JoinHandle<()>> = HashMap::new();
     let (notify, updates) = mpsc::sync_channel(2);
+    let mut source: Option<update::Source> = None;
     let mut pending: Option<update::Pending> = None;
     let mut completed = None;
     let mut connected = false;
@@ -101,6 +102,15 @@ fn run() -> Result<()> {
         workers.retain(|_, worker| !worker.is_finished());
         let listening = !desktop::ports(Some(port))?.is_empty();
         let targets = if listening { pages(&agent, port).ok() } else { None };
+        if !listening
+            && connected
+            && pending.is_none()
+            && let Some(previous) = source
+            && previous.handed_off()
+        {
+            log("调试端口已关闭，检测到原生更新交接记录，等待新版 Codex。");
+            pending = Some(update::Pending::new(previous));
+        }
         if let Some(install) = &mut pending {
             let instances = desktop::instances()?;
             match install.poll(Instant::now(), &instances, || desktop::package_version(None).ok()) {
@@ -125,6 +135,7 @@ fn run() -> Result<()> {
                     }
                     completed = Some(install.source);
                     pending = None;
+                    source = None;
                     if !connected {
                         continue;
                     }
@@ -132,6 +143,14 @@ fn run() -> Result<()> {
             }
         }
         if let Some(ids) = targets {
+            // 由常驻进程保存旧版身份，即使页面在发出安装通知前被关闭也能识别更新。
+            if !attach && (!connected || source.is_none() || (workers.is_empty() && !ids.is_empty())) {
+                match update::Source::current() {
+                    Ok(current) => source = Some(current),
+                    Err(error) if !connected => log(&format!("暂时无法跟踪 Codex 更新：{error}")),
+                    Err(_) => {},
+                }
+            }
             connected = true;
             restart_allowed = !attach;
             for id in ids {
@@ -145,14 +164,10 @@ fn run() -> Result<()> {
                 workers.insert(
                     id,
                     thread::spawn(move || {
-                        // 在原生安装有机会关闭窗口前，记录当前进程及其实际运行的包版本。
-                        let source = (!attach).then(update::Source::current);
-                        let on_update = |event| match &source {
-                            Some(Ok(source)) => {
-                                let _ = notify.try_send((*source, event));
-                            },
-                            Some(Err(error)) => log(&format!("无法跟踪 Codex 更新：{error}")),
-                            None => {},
+                        let on_update = |event| {
+                            if let Some(source) = source {
+                                let _ = notify.try_send((source, event));
+                            }
                         };
                         if let Err(error) = serve(port, &target, &home, &directory, on_update) {
                             log(&format!("页面连接结束：{error}"));
@@ -172,6 +187,7 @@ fn run() -> Result<()> {
                 };
                 port = new_port;
                 connected = false;
+                source = None;
                 start = Instant::now();
                 continue;
             }

@@ -26,7 +26,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Shell::{AO_NONE, ApplicationActivationManager, IApplicationActivationManager};
 use windows::core::{HSTRING, PWSTR};
 
-const FAMILY: &str = "OpenAI.Codex_2p2nqsd0c76g0";
+pub const FAMILY: &str = "OpenAI.Codex_2p2nqsd0c76g0";
 
 pub fn app_id() -> HSTRING {
     HSTRING::from(format!("{FAMILY}!App"))
